@@ -29,10 +29,10 @@ fn poll_eligibility() -> &'static str {
         for spec in SUPPORTED_MODELS {
             match groups
                 .iter_mut()
-                .find(|(vendor, roles, _)| *vendor == spec.vendor && *roles == spec.roles)
+                .find(|(vendor, roles, _)| *vendor == spec.vendor.as_str() && *roles == spec.roles)
             {
                 Some((_, _, models)) => models.push(spec.model),
-                None => groups.push((spec.vendor, spec.roles, vec![spec.model])),
+                None => groups.push((spec.vendor.as_str(), spec.roles, vec![spec.model])),
             }
         }
         let mut clauses = groups

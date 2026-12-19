@@ -55,7 +55,8 @@ def vocabulary(sources):
         for vendor in ids + rows:
             register(vendor, vendor)
         constants = dict(re.findall(r'const\s+(\w+)\s*:\s*&str\s*=\s*"([^"]+)"', text))
-        for block in lint_vendors.MODEL_BLOCK_RE.findall(text):
+        blocks = lint_vendors.MODEL_BLOCK_RE.findall(text)
+        for block in blocks + lint_vendors.DESCRIPTOR_BLOCK_RE.findall(text):
             if not (field := lint_vendors.VENDOR_FIELD_RE.search(block)):
                 continue
             vendor = field[1]
