@@ -1,9 +1,9 @@
-//! Tachyon [`ConfigApplyDriver`]: full `/cgi.lua/config` read, allowlisted
-//! patch, dry run, send and full readback over the pinned session.
+//! Tachyon [`ConfigApplyDriver`]: full `/cgi.lua/config` read, field
+//! update, dry run, send and full readback over the pinned session.
 
 use std::future::Future;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sqlx::{Sqlite, Transaction};
 
 use crate::{
@@ -16,10 +16,6 @@ use crate::{
 #[path = "release.rs"]
 mod release;
 
-#[path = "tachyon_patch.rs"]
-mod patch;
-use patch::TachyonConfigPatch;
-
 use super::driver::{
     self, ConfigApplyDriver, Inventory, PreparedApply, proof_cipher, proof_digest, snapshot,
 };
@@ -30,22 +26,18 @@ pub(super) const TACHYON: Inventory = Inventory {
     address_allowed: crate::tachyon::ntp_port_allowed,
 };
 
-enum Edit<'a> {
-    /// Legacy config job fields, including the SNMP secret.
-    Fields(&'a SafeFields),
-    Patch(&'a TachyonConfigPatch),
-    ReadOnly,
-}
-
+/// Approved Tachyon fields. A driver without an NTP server only reads.
 struct TachyonDriver<'a> {
-    edit: Edit<'a>,
-    server: &'a str,
+    fields: &'a SafeFields,
 }
 
-const READER: TachyonDriver<'static> = TachyonDriver {
-    edit: Edit::ReadOnly,
-    server: "",
+const READ_ONLY: SafeFields = SafeFields {
+    ntp: None,
+    syslog: None,
+    snmp_community: None,
 };
+
+const READER: TachyonDriver<'static> = TachyonDriver { fields: &READ_ONLY };
 
 impl ConfigApplyDriver for TachyonDriver<'_> {
     type Prepared = PreparedNtp;
@@ -53,7 +45,7 @@ impl ConfigApplyDriver for TachyonDriver<'_> {
     const INVENTORY: Inventory = TACHYON;
 
     fn approval_key(&self) -> &str {
-        self.server
+        self.fields.ntp.as_deref().unwrap_or_default()
     }
 
     fn read(
@@ -72,28 +64,12 @@ impl ConfigApplyDriver for TachyonDriver<'_> {
         credential: &Credential<'_>,
         firmware: &str,
     ) -> Result<PreparedNtp, ReadError> {
-        match self.edit {
-            Edit::Fields(fields) if fields.syslog.is_none() && fields.snmp_community.is_none() => {
-                prepare_ntp(target_id, target, credential, firmware, self.server).await
-            }
-            Edit::Fields(fields) => {
-                prepare_config(target_id, target, credential, firmware, fields).await
-            }
-            Edit::Patch(patch) => {
-                let mut prepared = prepare_config(
-                    target_id,
-                    target,
-                    credential,
-                    firmware,
-                    &SafeFields::default(),
-                )
-                .await?;
-                prepared.desired = patch
-                    .apply(&prepared.before, target.expected.role)
-                    .map_err(|_| ReadError::InvalidResponse)?;
-                Ok(prepared)
-            }
-            Edit::ReadOnly => Err(ReadError::InvalidResponse),
+        let fields = self.fields;
+        let server = fields.ntp.as_deref().ok_or(ReadError::InvalidResponse)?;
+        if fields.syslog.is_none() && fields.snmp_community.is_none() {
+            prepare_ntp(target_id, target, credential, firmware, server).await
+        } else {
+            prepare_config(target_id, target, credential, firmware, fields).await
         }
     }
 }
@@ -160,48 +136,6 @@ impl<A: ClaimAudit> Queue<A> {
         .await
     }
 
-    /// Apply approved Tachyon baseline changes (`ntp`, `syslog`, `timezone`,
-    /// `dns`) and verify the complete document. The permit binds the approved
-    /// NTP server, so `ntp` is required.
-    ///
-    /// # Errors
-    ///
-    /// Rejects unknown, unsupported or malformed fields before any device read.
-    /// Otherwise as [`Self::execute_tachyon_ntp`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep the lease, approved change and pinned device inputs explicit"
-    )]
-    pub async fn execute_tachyon_changes(
-        &self,
-        store: &SecretStore,
-        lease: &Lease,
-        target_id: i64,
-        fence: &DispatchFence<'_>,
-        target: &Target<'_>,
-        credential: &Credential<'_>,
-        firmware: &str,
-        changes: &Map<String, Value>,
-        clock: impl Fn() -> ClockReading,
-    ) -> Result<bool, QueueError> {
-        let patch = TachyonConfigPatch::from_changes(changes)
-            .map_err(|_| QueueError::TransitionRejected)?;
-        self.execute_tachyon_patch_checked(
-            store,
-            lease,
-            target_id,
-            fence,
-            target,
-            credential,
-            firmware,
-            &patch,
-            clock,
-            |_, _| {},
-            |_, _| true,
-        )
-        .await
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "The bench adds a reservation and document check to normal dispatch"
@@ -220,8 +154,7 @@ impl<A: ClaimAudit> Queue<A> {
         on_operation: impl Fn(&'static str, Option<ReadError>),
         check: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool, QueueError> {
-        let patch = TachyonConfigPatch::ntp(server).map_err(|_| QueueError::TransitionRejected)?;
-        self.execute_tachyon_patch_checked(
+        self.execute_tachyon_config_checked(
             store,
             lease,
             target_id,
@@ -229,46 +162,10 @@ impl<A: ClaimAudit> Queue<A> {
             target,
             credential,
             firmware,
-            &patch,
-            clock,
-            on_operation,
-            check,
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep the lease, approved patch and pinned device inputs explicit"
-    )]
-    async fn execute_tachyon_patch_checked(
-        &self,
-        store: &SecretStore,
-        lease: &Lease,
-        target_id: i64,
-        fence: &DispatchFence<'_>,
-        target: &Target<'_>,
-        credential: &Credential<'_>,
-        firmware: &str,
-        patch: &TachyonConfigPatch,
-        clock: impl Fn() -> ClockReading,
-        on_operation: impl Fn(&'static str, Option<ReadError>),
-        check: impl Fn(&Value, &Value) -> bool,
-    ) -> Result<bool, QueueError> {
-        let server = patch.ntp_server().ok_or(QueueError::TransitionRejected)?;
-        let driver = TachyonDriver {
-            edit: Edit::Patch(patch),
-            server,
-        };
-        self.execute_config(
-            &driver,
-            store,
-            lease,
-            target_id,
-            fence,
-            target,
-            credential,
-            firmware,
+            &SafeFields {
+                ntp: Some(server.into()),
+                ..SafeFields::default()
+            },
             clock,
             on_operation,
             check,
@@ -295,16 +192,11 @@ impl<A: ClaimAudit> Queue<A> {
         on_operation: impl Fn(&'static str, Option<ReadError>),
         check: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool, QueueError> {
-        let server = fields
-            .ntp
-            .as_deref()
-            .ok_or(QueueError::TransitionRejected)?;
-        let driver = TachyonDriver {
-            edit: Edit::Fields(fields),
-            server,
-        };
+        if fields.ntp.is_none() {
+            return Err(QueueError::TransitionRejected);
+        }
         self.execute_config(
-            &driver,
+            &TachyonDriver { fields },
             store,
             lease,
             target_id,
