@@ -64,7 +64,7 @@ pub(crate) struct VendorDescriptor {
     pub id: &'static str,
 }
 
-pub(crate) static VENDORS: &[VendorDescriptor] = &[
+pub(crate) const VENDORS: &[VendorDescriptor] = &[
     VendorDescriptor {
         vendor: Vendor::Tachyon,
         id: "tachyon",
