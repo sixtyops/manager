@@ -188,27 +188,35 @@ async fn password_rotation_blocks_restore(
 
 /// Keep rotation tuples and the seed that derived them. Keep the larger KDF
 /// counter so a restore never reuses a version. Restore refuses unresolved rows.
-async fn restore_password_rotations(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(
+async fn restore_password_rotations(
+    conn: &mut SqliteConnection,
+    version: i64,
+) -> Result<(), sqlx::Error> {
+    let (source, key_version) = if version >= 51 {
+        ("source", "key_version")
+    } else {
+        ("'local'", "1")
+    };
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "INSERT INTO main.password_kdf_seeds (purpose, seed_id)
              SELECT purpose, seed_id FROM backup.password_kdf_seeds;
-         INSERT INTO main.password_kdf_versions (seed_id, slot, purpose, last_version)
-             SELECT seed_id, slot, purpose, last_version FROM backup.password_kdf_versions
+         INSERT INTO main.password_kdf_versions (source, seed_id, key_version, slot, purpose, last_version)
+             SELECT {source}, seed_id, {key_version}, slot, purpose, last_version FROM backup.password_kdf_versions
              WHERE true
              ON CONFLICT DO UPDATE SET last_version = max(last_version, excluded.last_version);
          INSERT INTO main.password_rotations
              (id, device_id, secret_id, old_secret_version, new_secret_version, source, seed_id,
-              slot, purpose, old_version, new_version, state, pinned_fingerprint, expected_model,
+              key_version, slot, purpose, old_version, new_version, state, pinned_fingerprint, expected_model,
               expected_role, expected_serial, expected_firmware, restore_epoch,
               probe_attempts_used, probe_budget, next_probe_at, created_by, created_at,
               updated_at, resolved_at)
              SELECT id, device_id, secret_id, old_secret_version, new_secret_version, source,
-                 seed_id, slot, purpose, old_version, new_version, state, pinned_fingerprint,
+                 seed_id, {key_version}, slot, purpose, old_version, new_version, state, pinned_fingerprint,
                  expected_model, expected_role, expected_serial, expected_firmware,
                  restore_epoch, probe_attempts_used, probe_budget, next_probe_at, created_by,
                  created_at, updated_at, resolved_at
              FROM backup.password_rotations;",
-    )
+    )))
     .execute(conn)
     .await?;
     Ok(())
@@ -304,7 +312,7 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
     restore_targets(conn, version).await?;
     restore_device_fields(conn, version).await?;
     if version >= 50 {
-        restore_password_rotations(conn).await?;
+        restore_password_rotations(conn, version).await?;
     }
     crate::snapshots::restore_history(conn, version).await?;
     restore_backup_results(conn, now).await?;

@@ -6,14 +6,14 @@ use zeroize::Zeroizing;
 
 use super::{
     ADMIN_PURPOSE, ProfileFor, RotationError, RotationFence, RotationRequest, UNRESOLVED, audit,
-    restore_epoch,
+    local::LocalSeed, restore_epoch,
 };
 use crate::{
     devices::registry::{self, PasswordProfile},
     recovery::{SecretStore, StoreError},
     secrets::{
         decrypt_secret,
-        password::{DevicePassword, LocalSeed, PasswordError, PasswordSource, new_seed},
+        password::{DevicePassword, PasswordError, PasswordSource, SourceKey, SourceKind},
     },
 };
 
@@ -31,6 +31,8 @@ struct Credentials<'a> {
 #[derive(Clone, PartialEq, sqlx::FromRow)]
 struct Identity {
     vendor: String,
+    ip: String,
+    pin_transport: String,
     secret_id: String,
     secret_version: i64,
     pinned_fingerprint: Vec<u8>,
@@ -44,7 +46,9 @@ struct Identity {
 struct Allocation {
     identity: Identity,
     profile: PasswordProfile,
+    source: SourceKind,
     seed_id: String,
+    key_version: i64,
     new_version: i64,
 }
 
@@ -74,13 +78,27 @@ impl SecretStore {
         request: &RotationRequest<'_>,
         profile_for: ProfileFor,
     ) -> Result<RotationFence, RotationError> {
+        self.stage_with_source(request, profile_for, &LocalSeed { store: self })
+            .await
+    }
+
+    /// Derive through the selected source after committing its allocation.
+    pub(crate) async fn stage_with_source(
+        &self,
+        request: &RotationRequest<'_>,
+        profile_for: ProfileFor,
+        source: &impl PasswordSource,
+    ) -> Result<RotationFence, RotationError> {
         if request.probe_budget < 0 {
             return Err(RotationError::BudgetExhausted);
         }
-        let allocation = self.allocate_password_version(request, profile_for).await?;
-        let source = self.local_seed(&allocation.seed_id).await?;
+        let allocation = self
+            .allocate_password_version(request, profile_for, source.key())
+            .await?;
         let password = source
             .derive(
+                &allocation.seed_id,
+                allocation.key_version,
                 &allocation.identity.verified_serial,
                 ADMIN_PURPOSE,
                 allocation.new_version,
@@ -96,20 +114,32 @@ impl SecretStore {
         &self,
         request: &RotationRequest<'_>,
         profile_for: ProfileFor,
+        key: SourceKey<'_>,
     ) -> Result<Allocation, RotationError> {
         let _write = self.writes.lock().await;
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
         let identity = admissible_identity(&mut tx, request).await?;
         let profile = profile_for(&identity.vendor, &identity.model)
             .ok_or(PasswordError::UnsupportedProfile)?;
-        let seed_id = self.seed_id_in(&mut tx).await?;
+        self.verified_keyring(&mut tx).await?;
+        let seed_id = match key.seed_id {
+            None if key.kind == SourceKind::Local && key.key_version == 1 => {
+                self.seed_id_in(&mut tx).await?
+            }
+            Some(id) if key.kind == SourceKind::OpenBaoTransit => id.to_owned(),
+            _ => return Err(PasswordError::InvalidInput.into()),
+        };
         let new_version: i64 = sqlx::query_scalar(
-            "INSERT INTO password_kdf_versions (seed_id, slot, purpose, last_version)
-             VALUES (?, ?, ?, 1)
-             ON CONFLICT DO UPDATE SET last_version = last_version + 1
+            "INSERT INTO password_kdf_versions (source, seed_id, key_version, slot, purpose, last_version)
+             SELECT ?1, ?2, ?3, ?4, ?5, coalesce(max(last_version), 0) + 1
+             FROM password_kdf_versions
+             WHERE source = ?1 AND seed_id = ?2 AND slot = ?4 AND purpose = ?5
+             ON CONFLICT DO UPDATE SET last_version = excluded.last_version
              RETURNING last_version",
         )
+        .bind(key.kind.as_str())
         .bind(&seed_id)
+        .bind(key.key_version)
         .bind(&identity.verified_serial)
         .bind(ADMIN_PURPOSE)
         .fetch_one(&mut *tx)
@@ -118,7 +148,9 @@ impl SecretStore {
         Ok(Allocation {
             identity,
             profile,
+            source: key.kind,
             seed_id,
+            key_version: key.key_version,
             new_version,
         })
     }
@@ -158,15 +190,16 @@ impl SecretStore {
         let fence: RotationFence = sqlx::query_as(
             "INSERT INTO password_rotations
                 (device_id, secret_id, old_secret_version, new_secret_version, source, seed_id,
-                 slot, purpose, old_version, new_version, state, pinned_fingerprint,
+                 key_version, slot, purpose, old_version, new_version, state, pinned_fingerprint,
                  expected_model, expected_role, expected_serial, expected_firmware,
                  restore_epoch, probe_budget, created_by)
-             VALUES (?1, ?2, ?3, ?4, 'local', ?5, ?6, ?7,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                  (SELECT new_version FROM password_rotations
-                  WHERE device_id = ?1 AND seed_id = ?5 AND slot = ?6 AND purpose = ?7
+                  WHERE device_id = ?1 AND source = ?5 AND seed_id = ?6 AND key_version = ?7
+                    AND slot = ?8 AND purpose = ?9
                     AND state = 'succeeded' AND new_secret_version = ?3
                   ORDER BY id DESC LIMIT 1),
-                 ?8, 'staged', ?9, ?10, ?11, ?6, ?12, ?13, ?14, ?15)
+                 ?10, 'staged', ?11, ?12, ?13, ?8, ?14, ?15, ?16, ?17)
              RETURNING id, device_id, secret_id, old_secret_version, new_secret_version,
                        restore_epoch",
         )
@@ -174,7 +207,9 @@ impl SecretStore {
         .bind(&identity.secret_id)
         .bind(identity.secret_version)
         .bind(new_secret_version)
+        .bind(allocation.source.as_str())
         .bind(&allocation.seed_id)
+        .bind(allocation.key_version)
         .bind(&identity.verified_serial)
         .bind(ADMIN_PURPOSE)
         .bind(allocation.new_version)
@@ -195,48 +230,6 @@ impl SecretStore {
         audit(&mut tx, request.actor, "password_rotation.staged", &fence).await?;
         tx.commit().await?;
         Ok(fence)
-    }
-
-    /// Return the seed ID for the admin purpose. Create and verify a new seed if none exists.
-    async fn seed_id_in(&self, tx: &mut Transaction<'_, Sqlite>) -> Result<String, RotationError> {
-        if let Some(seed_id) =
-            sqlx::query_scalar("SELECT seed_id FROM password_kdf_seeds WHERE purpose = ?")
-                .bind(ADMIN_PURPOSE)
-                .fetch_optional(&mut **tx)
-                .await?
-        {
-            return Ok(seed_id);
-        }
-        let seed_id = format!(
-            "local-{}",
-            crate::auth::request_id().map_err(|_| PasswordError::Random)?
-        );
-        let seed = new_seed()?;
-        let secret_id = seed_secret_id(&seed_id);
-        let version = self.stage_secret_in(tx, &secret_id, &seed).await?;
-        self.verify_secret_in(tx, &secret_id, version).await?;
-        sqlx::query("INSERT INTO password_kdf_seeds (purpose, seed_id) VALUES (?, ?)")
-            .bind(ADMIN_PURPOSE)
-            .bind(&seed_id)
-            .execute(&mut **tx)
-            .await?;
-        Ok(seed_id)
-    }
-
-    pub(super) async fn local_seed(&self, seed_id: &str) -> Result<LocalSeed, RotationError> {
-        let mut tx = self.database.begin().await?;
-        let version: i64 = sqlx::query_scalar(
-            "SELECT version FROM secret_versions WHERE secret_id = ? AND state = 'verified'",
-        )
-        .bind(seed_secret_id(seed_id))
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::Unavailable)?;
-        let seed = self
-            .read_verified_in(&mut tx, &seed_secret_id(seed_id), version)
-            .await?;
-        tx.commit().await?;
-        Ok(LocalSeed { seed })
     }
 
     async fn read_verified_in(
@@ -262,10 +255,6 @@ impl SecretStore {
     }
 }
 
-fn seed_secret_id(seed_id: &str) -> String {
-    format!("kdf-seed:{seed_id}")
-}
-
 /// Load the verified identity of a device that may start a rotation.
 async fn admissible_identity(
     conn: &mut SqliteConnection,
@@ -275,7 +264,7 @@ async fn admissible_identity(
         return Err(RotationError::Stale);
     }
     let identity: Identity = sqlx::query_as(
-        "SELECT d.vendor, d.secret_id, d.secret_version, d.pinned_fingerprint, d.model, d.role,
+        "SELECT d.vendor, d.ip, d.pin_transport, d.secret_id, d.secret_version, d.pinned_fingerprint, d.model, d.role,
                 d.verified_serial, d.firmware_version
          FROM devices d JOIN secret_versions s
            ON s.secret_id = d.secret_id AND s.version = d.secret_version

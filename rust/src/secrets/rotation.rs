@@ -11,6 +11,7 @@ use crate::{
     recovery::{SecretStore, StoreError},
 };
 
+mod local;
 mod stage;
 
 /// SQL condition: device `$device` has an unresolved password rotation.
