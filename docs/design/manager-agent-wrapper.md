@@ -69,7 +69,8 @@ flowchart LR
 
 - **Strict MCP boundary:** The wrapper communicates with Manager only through `sixtyops-manager mcp` over the public HTTP API. It never opens SQLite, reads `SecretStore`, or contacts radio IPs.
 - **Least-privilege account:** The wrapper authenticates with a dedicated least-privilege Viewer account for readouts. Manager currently ships only Viewer, Operator, and Admin roles; Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) adds a separate scoped permission solely for advisory triage-note writes. The wrapper never holds Admin or Operator roles.
-- **Forbidden endpoints:** The wrapper must never call `/api/firmware/rollouts/{id}/resume`, `/api/firmware/rollouts/{id}/step`, `/api/firmware/rollouts/{id}/cancel`, `/api/firmware/rollouts`, `/api/firmware/rollouts/auto`, `/api/firmware/approve`, `/api/firmware/targets`, `/api/firmware/fetch`, `/api/firmware/attempts`, `/api/firmware/attempts/{id}/readback`, `/api/upload-firmware`, `/api/config-jobs/*`, `/api/arming/*`, or `/api/config/stop`.
+- **Permitted MCP readouts (`GET` only):** The wrapper may call only the read-only `GET` endpoints exposed through `sixtyops-manager mcp`, including `GET /api/firmware/rollouts` (`list_firmware_rollouts`), `GET /api/firmware/rollouts/{id}?include_evidence=true` (`get_firmware_rollout`), `GET /api/firmware/live` (`get_firmware_live`), `GET /api/firmware/next-window` (`get_next_window`), `GET /api/firmware/releases` and `GET /api/firmware/overview` (`get_firmware_targets`), `GET /api/topology` (`get_topology`), `GET /api/audit` (`list_audit_events`), and `GET /healthz`, `GET /api/weather/status`, `GET /api/settings`, and `GET /api/config/stop` (`get_system_status`), plus Slice W2's notice readout and scoped advisory triage endpoint.
+- **Forbidden write and control routes (mutating HTTP methods):** The wrapper must never call `POST /api/firmware/rollouts`, `POST /api/firmware/rollouts/auto`, `POST /api/firmware/rollouts/{id}/resume`, `POST /api/firmware/rollouts/{id}/step`, `POST /api/firmware/rollouts/{id}/cancel`, `POST /api/firmware/approve`, `POST /api/firmware/targets`, `POST /api/firmware/fetch`, `POST /api/firmware/attempts`, `POST /api/firmware/attempts/{id}/readback`, `POST /api/upload-firmware`, `POST /api/config-jobs/*` (any job create/apply/cancel), `POST /api/arming/*`, or `POST`/`DELETE /api/config/stop`.
 - **Single-writer invariant:** The wrapper never triggers concurrent writes alongside Manager v1 or any active rollout or config job.
 
 ### Runtime authority vs. repository peer pickup loop
@@ -134,9 +135,9 @@ Any of the following is Class A:
 
 ### Class B — Verified non-impacting tooling fault
 
-A halt is Class B only when fresh authenticated readback proves **current healthy target state** (online, exact target version, healthy RSSI, peer return, and `eth0` link-up when previously up) and the root cause is a non-safety Manager tooling bug. Note that readback proves current healthy state, not zero outage duration (a late CPE return did experience a longer reboot outage). Examples:
-- A CPE rebooted cleanly and returned healthy on the target firmware after the recovery poll timed out (late healthy return, reconciled via Slice W4b).
-- A pre-dispatch presentation, parser, or non-safety tooling bug failed closed before touching any radio.
+A halt is Class B only when the root cause is a non-safety Manager tooling bug and fresh authenticated readback satisfies the proof requirement for its sub-case:
+- **Pre-dispatch tooling fault** (for example, a pre-dispatch presentation, parser, or non-safety tooling bug failed closed before touching any radio): fresh authenticated readback and Manager state prove the head device was **not written**, has no pending firmware recovery row (`pending_firmware_recovery!`) or active `queue_site_leases` lock, remains healthy on its **starting version**, and passes live eligibility rechecks.
+- **Post-dispatch late healthy return** (a CPE rebooted cleanly and returned healthy after the recovery poll timed out, reconciled via Slice W4b): fresh authenticated readback proves **current healthy target state**—online, exact **target version**, healthy RSSI, peer return, and `eth0` link-up when previously up. Note that readback proves current healthy state, not zero outage duration (a late CPE return did experience a longer reboot outage).
 
 **Safety-guard exclusion:** Any code fix that modifies `SAFETY INVARIANT` guards, admission gates, recovery timeouts, or health thresholds **never qualifies for same-window resume**. Such fixes must complete full review, bench proof, and release gates and take effect in a later maintenance window.
 
@@ -155,7 +156,7 @@ A halt is Class B only when fresh authenticated readback proves **current health
 
 **Preconditions (all mandatory — canonical list linked from North Star and Rollout Logic):**
 1. **Verified Class B hold:** Rollout status is `held`; `held_reason` is neither `cutoff` nor `stop`; and W4a structured halt evidence (`firmware_rollout_halt_evidence`) classifies the hold as verified Class B. Classification uses structured halt evidence—not generic `held_reason` strings like `ineligible` or `failed`, which can occur on Class B pre-dispatch holds or late returns. Always reject unconditionally Class A holds: the four switch/router health holds (pending PR [#1644](https://github.com/sixtyops/manager/pull/1644)), `unverified_attempt`, and readback failures.
-2. **Per-window resume cap:** At most **one** bounded same-window resume is allowed per rollout per maintenance window (`resume_count == 0` before resume). Any second hold in the same window closes the window; remaining devices wait for a later window.
+2. **Per-window resume cap:** At most **one** bounded same-window resume is allowed per rollout per maintenance window (`resume_count == 0` before resume). Any second hold in the same window closes the window; the rollout stays `held` until operator resolution (and failed-device verification if cancelled) before a later window can derive a new automatic plan.
 3. **Inside original window:** `start_utc_ms <= now_utc_ms < cutoff_utc_ms`. Cutoff is immutable; resume never extends a window (reuses `next_dispatch` cutoff enforcement).
 4. **Unchanged armed plan:** The rollout's `plan_digest`, frozen member list, device order, and target image hashes are unchanged.
 5. **Active original hardware grant:** The original hardware YubiKey grant for `(plan_digest, window_key)` is still active, unrevoked, and unexpired (reuses `dispatch/gate.rs`).
@@ -167,7 +168,7 @@ A halt is Class B only when fresh authenticated readback proves **current health
 9. **Fresh hardware YubiKey touch for resume:** An authenticated human administrator completes a fresh FIDO2/WebAuthn hardware-key assertion bound to `(rollout_id, plan_digest, resume_key)` on `POST /api/firmware/rollouts/{id}/resume`. Manager records actor, hardware key ID, fault class, and `resume_key` in `firmware.rollout.resumed`.
 10. **Safety gates intact:** Every always-on gate (backup freshness, Weather Guard, NTP drift, topology order, halt-on-first-failure, cutoff, Global Stop) remains enforced for every remaining device (reuses existing dispatch checks).
 
-If any precondition fails—or if release gates do not complete before `cutoff_utc_ms`—the rollout stays held and remaining devices join the next window's derived plan.
+If any precondition fails—or if release gates do not complete before `cutoff_utc_ms`—the rollout stays `held`. Because `has_unresolved_failure` (`rust/src/firmware/rollout/auto.rs:310-329`) blocks new automatic plans while any non-cutoff hold persists, remaining devices do not automatically join the next window's plan until the operator resolves the held rollout (and, after cancellation, every failed device achieves a newer verified success on its exact image, per [rollout-logic.md](../rollout-logic.md)).
 
 ---
 
@@ -175,10 +176,11 @@ If any precondition fails—or if release gates do not complete before `cutoff_u
 
 | Boundary | Status | Actor / Role | Storage & State Transition | Audit Event | Fail-Closed Rule |
 |---|---|---|---|---|---|
-| Vendor release sync | Shipped | Manager sync worker | `firmware_releases` / `firmware_artifacts` | `firmware.fetched` | Checksum or metadata mismatch rejects artifact; never auto-pins. |
-| Durable notice cursor | Target (W2) | Manager sync worker | `firmware_notices` monotonic cursor row on new `(vendor, family, version, channel)` | `firmware.notice.created` | Deduplicated by `(vendor, family, version)`; never triggers download or pin. |
+| Vendor release discovery | Shipped | Manager sync worker (`sources/mod.rs::discover`) | `firmware_releases` metadata row (`sha256 IS NULL` until fetched) | None (metadata discovery emits no `audit_events` row today) | Metadata mismatch rejects update; never auto-pins. |
+| Vendor artifact fetch & verify | Shipped | Manager sync worker (`sources/mod.rs::record`) | `firmware_artifacts` verified blob + binds `firmware_releases.sha256` | `firmware.fetched` | Checksum, size, or metadata mismatch rejects artifact; never auto-pins. |
+| Durable notice cursor | Target (W2) | Manager sync worker | `firmware_notices` monotonic cursor row on new `(vendor, family, version, channel)` | `firmware.notice.created` (Target W2) | Deduplicated by `(vendor, family, version)`; never triggers download or pin. |
 | Notice ack & advisory triage | Target (W2) | Dedicated triage account (new W2 scoped non-Admin/Operator permission) | `firmware_release_triage`: `pending -> ready \| hold \| investigate` (idempotent by `(vendor, family, version, source_hash)`) | `firmware.triage.recorded` (Target W2) | Unreachable release notes or forums record `investigate`; strictly advisory (never admission or approval). |
-| Target pin & plan preview | Shipped | Human Admin (web UI) | Pinned family target + frozen `plan_digest` | `firmware.target.<vendor>.<family>` | Inventory or target drift invalidates preview digest; requires fresh preview. |
+| Target pin & plan preview | Shipped | Human Admin (web UI) | Pinned family target + frozen `plan_digest` | action `firmware.target`, target `firmware.target.<vendor>.<family>` (`targets.rs:358-364`) | Inventory or target drift invalidates preview digest; requires fresh preview. |
 | Rollout arming | Shipped | Human Admin + YubiKey | Active `armed_grants` row bound to `(plan_digest, window_key)` | `arming.grant.issued` | Missing hardware attestation, wrong `plan_digest`, or Global Stop blocks arming. |
 | Rollout dispatch | Shipped | Manager worker (`advance_rollout`) | `firmware_rollouts`: `queued -> running -> held \| complete \| cancelled` | `firmware.worker.*` | Any failed gate, device error, Stop, or cutoff halts new starts immediately. |
 | Structured halt evidence | Target (W4a) | Manager rollout worker / step | `firmware_rollout_halt_evidence` written atomically on transition to `held` (retained with rollout history) | `firmware.rollout.held` (Target W4a) | Missing or ambiguous evidence defaults fault classification to Class A (hard stop). |

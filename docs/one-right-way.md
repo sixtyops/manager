@@ -53,8 +53,8 @@ Class B late return. Under Target Slice W4c
 [#1646](https://github.com/sixtyops/manager/issues/1646)), only a verified
 non-impacting tooling fault (Class B) may resume the existing held rollout
 inside the original cutoff—at most once per rollout per window, with any
-later hold closing the window so remaining devices wait for a later window—when
-every precondition passes
+later hold closing the window until operator resolution before a later
+window can derive a new automatic plan—when every precondition passes
 ([bounded same-window resume contract](design/manager-agent-wrapper.md#bounded-same-window-resume-contract)).
 "How fast" changes pacing within these limits, not concurrent exposure.
 Manual proof uses the same gates and records an explicit Hold exception.
