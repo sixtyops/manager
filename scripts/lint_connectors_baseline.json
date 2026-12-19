@@ -37,15 +37,11 @@
   },
   "rust/src/executor/permit.rs": {
     "literals": 1,
-    "paths": 7
-  },
-  "rust/src/executor/result.rs": {
-    "literals": 0,
-    "paths": 4
+    "paths": 1
   },
   "rust/src/executor/tachyon.rs": {
     "literals": 1,
-    "paths": 8
+    "paths": 5
   },
   "rust/src/firmware/dispatch/driver.rs": {
     "literals": 4,
