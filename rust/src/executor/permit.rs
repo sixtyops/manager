@@ -13,15 +13,13 @@ mod result;
 #[path = "schedule.rs"]
 pub(super) mod schedule;
 
+#[path = "driver.rs"]
+mod driver;
+
 #[path = "tachyon.rs"]
 mod tachyon;
 
-use tachyon::{PostPush, PrePush};
-
-enum ResultEvidence<'a> {
-    Known(AttemptOutcome),
-    Tachyon(PostPush<'a>),
-}
+use driver::{PrePush, ResultEvidence};
 
 /// The approved intent and AP ownership observed before requesting dispatch.
 pub struct DispatchFence<'a> {
@@ -295,16 +293,14 @@ impl<A: ClaimAudit> Queue<A> {
         };
         let mut pre_push_tx = tx.begin().await?;
         let (pre_push, proof) = if let (Some(pre), Some(_)) = (capture, firmware_fresh_until_ms) {
-            if !tachyon::matches_inventory(&mut pre_push_tx, target_id, pre.target, pre.firmware)
-                .await?
-            {
+            if !pre.matches_inventory(&mut pre_push_tx, target_id).await? {
                 return Err(QueueError::TransitionRejected);
             }
-            let verification = tachyon::capture_proof(config_store, &mut pre_push_tx, pre).await?;
+            let verification = driver::capture_proof(config_store, &mut pre_push_tx, pre).await?;
             let Some(export) = pre.before.as_object() else {
                 return Err(QueueError::TransitionRejected);
             };
-            let snapshot = tachyon::snapshot(
+            let snapshot = driver::snapshot(
                 config_store,
                 &mut pre_push_tx,
                 target_id,
@@ -407,7 +403,7 @@ impl<A: ClaimAudit> Queue<A> {
         };
         if stop::stopped(&mut tx).await?
             || Self::pending_attempt(&mut tx, lease).await? != (permit.target, permit.attempt)
-            || !tachyon::matches_inventory(&mut tx, permit.target, pre.target, pre.firmware).await?
+            || !pre.matches_inventory(&mut tx, permit.target).await?
         {
             return Ok(false);
         }
@@ -584,13 +580,14 @@ mod tests {
         let baseline = json!({"services": {"ntp": {"servers": ["baseline.example"]}}});
         let desired = json!({"services": {"ntp": {"servers": ["desired.example"]}}});
         let pre = PrePush {
+            inventory: tachyon::TACHYON,
             target: &target,
             firmware,
             server: "desired.example",
             before: &baseline,
             desired: &desired,
         };
-        let proof = tachyon::capture_proof(&store, &mut tx, &pre).await.unwrap();
+        let proof = driver::capture_proof(&store, &mut tx, &pre).await.unwrap();
         sqlx::query(
             "INSERT INTO config_write_attempts
                 (id, job_id, target_id, ap_id, lease_generation, intent_digest, started_at, config_proof)
@@ -608,7 +605,8 @@ mod tests {
         let mut document = baseline.clone();
         document["extra"] = json!("unexpected");
         for document in [baseline, document] {
-            let readback = ResultEvidence::Tachyon(PostPush {
+            let readback = ResultEvidence::Readback(driver::PostPush {
+                inventory: tachyon::TACHYON,
                 store: &store,
                 target: &target,
                 firmware,
@@ -655,7 +653,7 @@ mod tests {
             "snmp": {"enabled": false},
             "ntp": {"servers": ["time.example"]},
         });
-        tachyon::snapshot(
+        driver::snapshot(
             &store,
             &mut capture,
             1,
