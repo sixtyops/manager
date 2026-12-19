@@ -1,18 +1,12 @@
 use super::{Error, FirmwareSource};
 use crate::firmware::policy;
 use reqwest::{Client, Response, Url};
-use rustls::pki_types::pem::PemObject as _;
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
-use tokio::sync::OnceCell;
+use std::{net::SocketAddr, time::Duration};
+
+pub(crate) use crate::outbound_http::public;
 
 pub(super) const WAVE_API: &str = "https://fw-update.ui.com/api/firmware?filter=eq~~platform~~wave&limit=500&filter=eq~~product~~";
 pub(super) const WAVE_DOWNLOAD: &str = "https://fw-download.ubnt.com/data/";
-
-static SYSTEM_TLS: OnceCell<Arc<rustls::ClientConfig>> = OnceCell::const_new();
 
 pub(super) fn binary_name<'a>(source: &dyn FirmwareSource, url: &'a str) -> Result<&'a str, Error> {
     let path = url.strip_prefix(source.binaries()).ok_or(Error::Vendor)?;
@@ -25,24 +19,6 @@ pub(super) fn binary_name<'a>(source: &dyn FirmwareSource, url: &'a str) -> Resu
         return Err(Error::Vendor);
     }
     path.rsplit('/').next().ok_or(Error::Vendor)
-}
-
-pub(crate) fn public(address: IpAddr) -> bool {
-    let IpAddr::V4(ip) = address else {
-        return false;
-    };
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_documentation()
-        && !matches!(
-            ip.octets(),
-            [0 | 224..=255, ..]
-                | [100, 64..=127, ..]
-                | [192, 0, 0, _]
-                | [192, 88, 99, _]
-                | [198, 18 | 19, ..]
-        )
 }
 
 async fn get(raw: &str, limit: usize) -> Result<Response, Error> {
@@ -60,49 +36,13 @@ async fn get(raw: &str, limit: usize) -> Result<Response, Error> {
     request(&client, url, limit).await
 }
 
-#[expect(deprecated, reason = "Use the ring provider for the static build.")]
 pub(crate) async fn pinned_client(
     host: &str,
     address: SocketAddr,
     https: bool,
 ) -> Result<Client, Error> {
-    let tls = SYSTEM_TLS
-        .get_or_try_init(|| async {
-            tokio::task::spawn_blocking(|| {
-                let bundle = match std::fs::read("/etc/ssl/certs/ca-certificates.crt") {
-                    Ok(bundle) => bundle,
-                    Err(_) => std::fs::read("/etc/ssl/cert.pem").map_err(|_| Error::Vendor)?,
-                };
-                let mut roots = rustls::RootCertStore::empty();
-                roots.add_parsable_certificates(
-                    rustls::pki_types::CertificateDer::pem_slice_iter(&bundle)
-                        .filter_map(Result::ok),
-                );
-                if roots.is_empty() {
-                    return Err(Error::Vendor);
-                }
-                let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .map_err(|_| Error::Vendor)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-                Ok(Arc::new(tls))
-            })
-            .await
-            .map_err(|_| Error::Vendor)?
-        })
-        .await?;
-    Client::builder()
-        .use_preconfigured_tls(tls.as_ref().clone())
-        .https_only(https)
-        .no_proxy()
-        .resolve(host, address)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(90))
-        .build()
+    crate::outbound_http::pinned_client(host, address, https)
+        .await
         .map_err(|_| Error::Vendor)
 }
 
@@ -142,22 +82,4 @@ pub(super) async fn read_page(mut response: Response) -> Result<String, Error> {
         bytes.extend_from_slice(&chunk);
     }
     String::from_utf8(bytes).map_err(|_| Error::Vendor)
-}
-
-#[test]
-fn dns_excludes_nonpublic_destinations() {
-    for ip in [
-        "127.0.0.1",
-        "10.0.0.2",
-        "172.31.0.1",
-        "192.168.0.1",
-        "100.64.0.1",
-        "169.254.169.254",
-        "0.0.0.0",
-        "::1",
-        "::ffff:127.0.0.1",
-    ] {
-        assert!(!public(ip.parse().unwrap()));
-    }
-    assert!(public("1.1.1.1".parse().unwrap()));
 }
