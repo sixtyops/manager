@@ -22,6 +22,8 @@ use x509_cert::{
     time::{Time, Validity},
 };
 
+use crate::audit::AuditSinkStatus;
+
 use super::{
     ArmingError, ensure_challenge_live, ensure_key_active, valid_digest, verify_assertion,
 };
@@ -853,8 +855,14 @@ async fn verify_binds_held_scheduled_rollout_and_rejects_terminal_states() {
         .await
         .unwrap();
         let origin = Url::parse("https://manager.example").unwrap();
-        let app = super::web::admin_router(pool.clone(), &origin, Vec::new(), false)
-            .layer(Extension(crate::auth::Admin::for_test()));
+        let app = super::web::admin_router(
+            pool.clone(),
+            &origin,
+            Vec::new(),
+            false,
+            AuditSinkStatus::Disabled,
+        )
+        .layer(Extension(crate::auth::Admin::for_test()));
         (app, pool, challenge_id, key, cred, now_s)
     }
     async fn verify(
@@ -940,8 +948,14 @@ async fn revoking_key_marks_consumed_bound_grants_revoked() {
         .await
         .unwrap();
     let origin = Url::parse("https://manager.example").unwrap();
-    let app = super::web::admin_router(pool.clone(), &origin, Vec::new(), false)
-        .layer(Extension(crate::auth::Admin::for_test()));
+    let app = super::web::admin_router(
+        pool.clone(),
+        &origin,
+        Vec::new(),
+        false,
+        AuditSinkStatus::Disabled,
+    )
+    .layer(Extension(crate::auth::Admin::for_test()));
     let path = format!("/api/arming/keys/{key_id}");
     let missing = arming_request(app.clone(), "DELETE", &path, None).await;
     assert_eq!(missing.status(), axum::http::StatusCode::FORBIDDEN);
@@ -1023,8 +1037,14 @@ async fn verify_is_rejected_while_global_stop_is_engaged() {
     .await
     .unwrap();
     let origin = Url::parse("https://manager.example").unwrap();
-    let app = super::web::admin_router(pool.clone(), &origin, Vec::new(), false)
-        .layer(Extension(crate::auth::Admin::for_test()));
+    let app = super::web::admin_router(
+        pool.clone(),
+        &origin,
+        Vec::new(),
+        false,
+        AuditSinkStatus::Disabled,
+    )
+    .layer(Extension(crate::auth::Admin::for_test()));
     let (client, auth, sig) = signed_assertion(5, 1, "https://manager.example", &[42u8; 32], &key);
     let make_request = |app: axum::Router| {
         let body = json!({
@@ -1218,8 +1238,14 @@ async fn enrollment_bootstraps_then_requires_fresh_enrollment_proof() {
     )
     .unwrap();
     let origin = Url::parse("https://manager.example").unwrap();
-    let app = super::admin_router(pool.clone(), &origin, vec![fx.root.clone()], false)
-        .layer(Extension(crate::auth::Admin::for_test()));
+    let app = super::admin_router(
+        pool.clone(),
+        &origin,
+        vec![fx.root.clone()],
+        false,
+        AuditSinkStatus::Disabled,
+    )
+    .layer(Extension(crate::auth::Admin::for_test()));
     let first_key = &fx.cred_key;
     let path = "/api/arming/keys";
     let first = registration_body(&app, &fx, &cert, 1, first_key).await;
@@ -1309,12 +1335,18 @@ async fn second_admin_stages_and_verifies_only_with_their_own_key() {
         .unwrap();
 
     let origin = Url::parse("https://manager.example").unwrap();
-    let app = super::admin_router(pool.clone(), &origin, vec![], false)
-        .layer(Extension(crate::auth::Admin::for_test()))
-        .merge(
-            super::operator_router(pool.clone(), false)
-                .layer(Extension(crate::auth::InventoryActor::admin_for_test())),
-        );
+    let app = super::admin_router(
+        pool.clone(),
+        &origin,
+        vec![],
+        false,
+        AuditSinkStatus::Disabled,
+    )
+    .layer(Extension(crate::auth::Admin::for_test()))
+    .merge(
+        super::operator_router(pool.clone(), false)
+            .layer(Extension(crate::auth::InventoryActor::admin_for_test())),
+    );
     let stage = json!({"plan_digest":"ab".repeat(32), "window_key":"sched:w"});
     let path = "/api/arming/challenges";
     let staged = arming_request(app.clone(), "POST", path, Some(&stage)).await;
@@ -1367,13 +1399,19 @@ async fn bench_key_requires_opt_in_and_uses_single_use_scheduled_grant() {
     let pool = arming_test_pool().await;
     let origin = Url::parse("https://manager.example").unwrap();
     let app = |username: &str, enabled| {
-        super::admin_router(pool.clone(), &origin, vec![], enabled)
-            .layer(Extension(crate::auth::Admin::named_for_test(username)))
-            .merge(
-                super::operator_router(pool.clone(), enabled).layer(Extension(
-                    crate::auth::InventoryActor::named_admin_for_test(username),
-                )),
-            )
+        super::admin_router(
+            pool.clone(),
+            &origin,
+            vec![],
+            enabled,
+            AuditSinkStatus::Disabled,
+        )
+        .layer(Extension(crate::auth::Admin::named_for_test(username)))
+        .merge(
+            super::operator_router(pool.clone(), enabled).layer(Extension(
+                crate::auth::InventoryActor::named_admin_for_test(username),
+            )),
+        )
     };
     let fixture = attestation_fixture().unwrap();
     let mut registration = registration_body(
