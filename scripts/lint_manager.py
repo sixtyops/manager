@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import lint_baseline
+import lint_connectors
 import lint_gate
 import lint_rust
 import lint_ui
@@ -447,6 +448,7 @@ def main(argv: list[str] | None = None) -> int:
     errors = check_cargo_lints(root)
     errors.extend(lint_ui.check_ui(root))
     errors.extend(lint_vendors.check_vendors(root))
+    errors.extend(lint_connectors.check_manager(root, args.base_ref))
     if args.base_ref is not None:
         errors.extend(lint_baseline.check_base(root, args.base_ref, baseline))
     ratchet_errors, shrink_notices = compare_against_baseline(metrics, baseline)
