@@ -27,6 +27,17 @@ rollout cannot reopen that window. Resolve the failed rollout before planning
 another window. After cancellation, each failed device needs a newer verified
 success on its exact image. A cutoff alone allows a new plan for a later window.
 
+**Same-window resume of an existing held rollout (Shipped vs. Target):**
+Today, `POST /api/firmware/rollouts/{id}/resume` accepts any `held` rollout
+except `cutoff` or pending recovery and resets failed members to `pending`.
+Under Target Slice W4c ([#1652](https://github.com/sixtyops/manager/issues/1652),
+recorded in [#1646](https://github.com/sixtyops/manager/issues/1646)), Manager
+narrows `/resume` fail-closed. Class A failures (including all switch/router
+health holds) keep the rollout held for a later window. Only a verified Class B
+tooling fault may resume inside the original window—at most once per rollout
+per window—when all preconditions pass ([bounded same-window resume contract](design/manager-agent-wrapper.md#bounded-same-window-resume-contract)).
+This never reopens a window to new automatic plans.
+
 If inventory or targets change after plan creation, the preview still shows
 the current window and groups. It blocks arming from the preview and omits
 the old digest. Inspect the existing rollout before creating a new plan.
