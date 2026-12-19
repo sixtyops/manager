@@ -25,12 +25,14 @@ use crate::{
         verify_assertion,
     },
     auth::{Admin, AuthError, InventoryActor},
+    bootstrap::connectors::AuditSinkStatus,
 };
 
 #[derive(Clone)]
 pub(super) struct Web {
     pub(super) pool: SqlitePool,
     pub(super) origin: Url,
+    pub(super) audit_sink_status: AuditSinkStatus,
     roots: Vec<x509_cert::Certificate>,
     allow_dev_bench_key: bool,
 }
@@ -96,10 +98,12 @@ pub(crate) fn admin_router(
     origin: &Url,
     roots: Vec<x509_cert::Certificate>,
     allow_dev_bench_key: bool,
+    audit_sink_status: AuditSinkStatus,
 ) -> Router {
     let web = Web {
         pool,
         origin: origin.clone(),
+        audit_sink_status,
         roots,
         allow_dev_bench_key,
     };
