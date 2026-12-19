@@ -28,7 +28,7 @@ The external agent wrapper is an **optional integration** (matching the Standalo
 | Global Stop | Shipped | `rust/src/stop/` |
 | Same-window rollout resume (`POST /api/firmware/rollouts/{id}/resume`) | Shipped (unbounded except `cutoff` and pending recovery) | `rust/src/firmware/rollout/mod.rs`, `rust/src/firmware/rollout/web.rs` |
 | Thin read-only/planning stdio MCP server (`sixtyops-manager mcp`) | Shipped | `rust/src/mcp/` |
-| Durable firmware-notice cursor and advisory triage readouts | Target | Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) |
+| Scoped wrapper read permission, durable firmware-notice cursor, and advisory triage readouts | Target | Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) |
 | Optional external release intake watcher and Signal notifications | Target | Slice W3 ([#1649](https://github.com/sixtyops/manager/issues/1649)) |
 | Structured halt-evidence persistence and MCP readouts | Target | Slice W4a ([#1650](https://github.com/sixtyops/manager/issues/1650)) |
 | Verified late-recovery readback reconciliation | Target | Slice W4b ([#1651](https://github.com/sixtyops/manager/issues/1651)) |
@@ -68,8 +68,8 @@ flowchart LR
 ### Wrapper credential and API boundary
 
 - **Strict MCP boundary:** The wrapper communicates with Manager only through `sixtyops-manager mcp` over the public HTTP API. It never opens SQLite, reads `SecretStore`, or contacts radio IPs.
-- **Least-privilege account:** The wrapper authenticates with a dedicated least-privilege Viewer account for readouts. Manager currently ships only Viewer, Operator, and Admin roles; Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) adds a separate scoped permission solely for advisory triage-note writes. The wrapper never holds Admin or Operator roles.
-- **Permitted MCP readouts (`GET` only):** The wrapper may call only the read-only `GET` endpoints exposed through `sixtyops-manager mcp`, including `GET /api/firmware/rollouts` (`list_firmware_rollouts`), `GET /api/firmware/rollouts/{id}?include_evidence=true` (`get_firmware_rollout`), `GET /api/firmware/live` (`get_firmware_live`), `GET /api/firmware/next-window` (`get_next_window`), `GET /api/firmware/releases` and `GET /api/firmware/overview` (`get_firmware_targets`), `GET /api/topology` (`get_topology`), `GET /api/audit` (`list_audit_events`), and `GET /healthz`, `GET /api/weather/status`, `GET /api/settings`, and `GET /api/config/stop` (`get_system_status`), plus Slice W2's notice readout and scoped advisory triage endpoint.
+- **Least-privilege account and scoped route split:** Manager currently ships only Viewer, Operator, and Admin roles, and mounts `crate::audit::router` and `crate::firmware::router` behind `require_admin` (`rust/src/bootstrap/mod.rs:210-213`, `rust/src/auth/web.rs:83`), so a shipped Viewer account cannot read firmware or audit endpoints yet. Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) splits those read-only `GET` handlers from mutating firmware routes and introduces a dedicated non-Admin, non-Operator **scoped wrapper permission** granting read access exclusively to the permitted MCP `GET` routes below plus advisory triage-note writes. Slice W2 must include authorization tests verifying `200` on every required evidence readout and `403` on every forbidden write/control route. The wrapper never holds Admin or Operator roles.
+- **Permitted MCP readouts (`GET` only) and W2 triage scope:** Once Slice W2 splits the read routes out of `require_admin`, the wrapper account may call only `GET /api/firmware/rollouts` (`list_firmware_rollouts`), `GET /api/firmware/rollouts/{id}?include_evidence=true` (`get_firmware_rollout`), `GET /api/firmware/live` (`get_firmware_live`), `GET /api/firmware/next-window` (`get_next_window`), `GET /api/firmware/releases` and `GET /api/firmware/overview` (`get_firmware_targets`), `GET /api/topology` (`get_topology`), `GET /api/audit` (`list_audit_events`), `GET /api/audit/verify` (`get_audit_verify`), `GET /healthz`, `GET /api/weather/status`, `GET /api/settings`, and `GET /api/config/stop` (`get_system_status`), plus Slice W2's notice readout and scoped advisory triage endpoint.
 - **Forbidden write and control routes (mutating HTTP methods):** The wrapper must never call `POST /api/firmware/rollouts`, `POST /api/firmware/rollouts/auto`, `POST /api/firmware/rollouts/{id}/resume`, `POST /api/firmware/rollouts/{id}/step`, `POST /api/firmware/rollouts/{id}/cancel`, `POST /api/firmware/approve`, `POST /api/firmware/targets`, `POST /api/firmware/fetch`, `POST /api/firmware/attempts`, `POST /api/firmware/attempts/{id}/readback`, `POST /api/upload-firmware`, `POST /api/config-jobs/*` (any job create/apply/cancel), `POST /api/arming/*`, or `POST`/`DELETE /api/config/stop`.
 - **Single-writer invariant:** The wrapper never triggers concurrent writes alongside Manager v1 or any active rollout or config job.
 
@@ -77,7 +77,7 @@ flowchart LR
 
 `AGENTS.md` designates the pickup loop as the sole scheduler for repository development work and prohibits loop jobs from accessing production or lab hardware. The external wrapper does **not** run inside the repository pickup loop and does not create pickup-loop wake jobs:
 
-- The wrapper runs as an **operator-deployed product runtime** configured explicitly by the operator with least-privilege Viewer read access to a target Manager URL (`sixtyops manager dev` or `treehouse prod sixtyops manager`).
+- The wrapper runs as an **operator-deployed product runtime** configured explicitly by the operator with the Slice W2 scoped wrapper read account (non-Admin, non-Operator) against a target Manager URL (`sixtyops manager dev` or `treehouse prod sixtyops manager`).
 - When the maintenance window watcher opens a Class B code-fix PR in `sixtyops/manager`, it acts as a standard repository peer for that PR: it files or links a tracking issue, works in a Paseo worktree off `origin/main`, commits as `loop-codebot`, follows `.github/pull_request_template.md` (`## Prompt`), adds a `changelog.d/` fragment when user-facing, runs `python3 scripts/lint_manager.py` and Cargo checks, and submits to the designated independent reviewer and exact-head bench gates.
 
 ---
@@ -109,11 +109,13 @@ flowchart LR
 **Detail.**
 
 1. **Wakeup:** Before `start_utc_ms`, the operator-configured wrapper runtime reads `get_next_window` and `list_firmware_rollouts` via MCP. When an armed rollout is queued for the upcoming window, the runtime wakes a watcher session at `start_utc_ms`.
-2. **Full-run observation:** While the rollout is `queued` or `running`, the watcher monitors `get_firmware_live`, `get_firmware_rollout`, `get_topology`, `get_system_status`, and `list_audit_events`.
-3. **Normal completion, cutoff, or operator stop:**
-   - When the rollout reaches `complete` or halts cleanly on `held_reason='cutoff'` with no failed device, the watcher sends one concise additive Signal summary and exits.
-   - When the rollout halts on `held_reason='stop'` (Global Stop), the watcher treats it as an operator control action—never a fault—sends a brief acknowledgement on Signal, and exits.
-4. **Halt triage:** When the rollout enters `held` with any other reason, or when a pre-dispatch gate stalls progress unexpectedly, the watcher inspects structured halt evidence (Slice W4a) and classifies the fault as Class A or Class B.
+2. **Full-run observation and authoritative Global Stop check:** While the rollout is `queued` or `running`, the watcher monitors `get_system_status` (`GET /api/config/stop`), `get_firmware_live`, `get_firmware_rollout`, `get_topology`, and `list_audit_events`. On every cycle—and before any stall or fault triage—the watcher checks authoritative Global Stop state (`global_stop.stopped`). Because `firmware_rollout_worker` returns immediately when Global Stop is active and can leave the rollout in `queued` or `running` without transitioning to `held` (`rust/src/firmware/rollout/worker.rs:191-193, 492-504`), the watcher must never wait for `held_reason='stop'` or misclassify an active Global Stop pause as a tooling stall.
+3. **Global Stop pause and operator resume observation:**
+   - When `global_stop.stopped == true` (whether the rollout stays `queued`/`running` or transitions to `held` with `held_reason='stop'`), the watcher treats it as an operator control action—never a Class A or Class B fault—sends one brief Signal acknowledgement, and stays in passive observation until `cutoff_utc_ms` or rollout termination (`cancelled`/`complete`).
+   - If the operator clears Global Stop before `cutoff_utc_ms` while the rollout remains `queued` or `running`, dispatch resumes under the existing worker and the watcher continues normal observation through completion or cutoff.
+   - If Global Stop remains active past `cutoff_utc_ms` (or the rollout transitions to `cancelled`), the watcher sends a concise final status summary and exits.
+4. **Normal completion or cutoff:** When the rollout reaches `complete` or halts cleanly on `held_reason='cutoff'` with no failed device, the watcher sends one concise additive Signal summary and exits.
+5. **Halt or stall triage:** Only when `global_stop.stopped == false` and the rollout enters `held` with a non-`cutoff`, non-`stop` reason—or stalls without progress—does the watcher inspect structured halt evidence (Slice W4a) and classify the fault as Class A or Class B.
 
 ---
 
@@ -197,10 +199,11 @@ Deliver in dependency order under sub-epic [#1646](https://github.com/sixtyops/m
 1. **Slice W1 ([#1647](https://github.com/sixtyops/manager/issues/1647)) — Architecture and contract alignment:**
    - Publish `docs/design/manager-agent-wrapper.md`.
    - Align `docs/north-star.md`, `docs/rollout-logic.md`, `docs/one-right-way.md`, and `AGENTS.md` with [#1646](https://github.com/sixtyops/manager/issues/1646) while keeping Shipped vs. Target exact.
-2. **Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) — Durable firmware-notice feed and advisory triage readouts in Manager + MCP:**
+2. **Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) — Scoped wrapper read permission, durable firmware-notice feed, and advisory triage readouts in Manager + MCP:**
+   - Split read-only firmware and audit `GET` routes out of `require_admin` (`rust/src/bootstrap/mod.rs:210-213`, `rust/src/auth/web.rs:83`) behind a dedicated non-Admin, non-Operator scoped wrapper permission covering every permitted MCP readout, with tests verifying `200` on required readouts and `403` on all mutating/control routes.
    - Persist `firmware_notices` cursor rows when `rust/src/firmware/sources/` discovers a new release and emit `firmware.notice.created`.
-   - Add scoped read/record routes and MCP tools for notices and advisory triage packets (`firmware.triage.recorded`) under least-privilege non-Admin credentials.
-   - Update `docs/mcp-setup.md` to document the advisory triage tool boundary alongside read-only tools.
+   - Add scoped read/record routes and MCP tools for notices and advisory triage packets (`firmware.triage.recorded`).
+   - Update `docs/mcp-setup.md` to document the scoped wrapper account and advisory triage tool boundary alongside read-only tools.
 3. **Slice W3 ([#1649](https://github.com/sixtyops/manager/issues/1649)) — Optional external release intake watcher and Signal notifications:**
    - Build the external intake watcher runtime consuming `sixtyops-manager mcp`.
    - Fetch vendor release notes (security and performance focus), search vendor/WISP forums, record advisory triage packets, and send additive Signal notices.
@@ -212,6 +215,6 @@ Deliver in dependency order under sub-epic [#1646](https://github.com/sixtyops/m
 6. **Slice W4c ([#1652](https://github.com/sixtyops/manager/issues/1652)) — Fail-closed narrowing of same-window resume:**
    - Narrow `POST /api/firmware/rollouts/{id}/resume` to enforce all ten preconditions (Class B evidence check, one-resume-per-window cap, fresh hardware YubiKey assertion bound to `(rollout_id, plan_digest, resume_key)`, rejection of Class A / switch holds / `cutoff` / `stop`, and reuse of existing dispatch checks) with Rust acceptance tests.
 7. **Slice W5 ([#1653](https://github.com/sixtyops/manager/issues/1653)) — Optional external maintenance window watcher:**
-   - Build the external product runtime that wakes at `start_utc_ms`, monitors armed rollouts via `sixtyops-manager mcp` using Viewer credentials, escalates Class A holds on Signal, and opens peer-compliant PRs + Signal notices for verified Class B faults.
+   - Build the external product runtime that wakes at `start_utc_ms`, monitors armed rollouts via `sixtyops-manager mcp` using the Slice W2 scoped wrapper account, checks authoritative Global Stop state (`global_stop.stopped`) before stall triage and keeps observing if Stop clears before cutoff, escalates Class A holds on Signal, and opens peer-compliant PRs + Signal notices for verified Class B faults.
 8. **Slice W6 ([#1654](https://github.com/sixtyops/manager/issues/1654)) — Authorized dev bench validation drill:**
    - Run an end-to-end drill on `sixtyops manager dev` under [dev-hardware-validation.md](../dev-hardware-validation.md) with a named run brief and real bench hardware, confirming backup continuity for Treehouse Ops before enabling the optional wrapper against `treehouse prod sixtyops manager`.
