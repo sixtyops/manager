@@ -4,6 +4,9 @@ use zeroize::Zeroizing;
 
 use crate::recovery::{SecretStore, StoreError};
 
+pub(crate) mod password;
+pub(crate) mod rotation;
+
 impl SecretStore {
     /// Stage a secret and return its version. Verify the version after device proof.
     ///

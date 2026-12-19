@@ -24,6 +24,30 @@ pub struct ModelSpec {
     pub supports_snmp_location: bool,
     pub supports_config_write: bool,
     pub supports_firmware: bool,
+    /// The model accepts the exact derived password profile with no truncation.
+    pub supports_password_rotation: bool,
+}
+
+/// Password form a model must accept for rotation. Lab proof checks length,
+/// charset, truncation and lockout threshold before a model enables it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PasswordProfile {
+    pub length: usize,
+    pub charset: &'static [u8],
+}
+
+/// Output of the Treehouse KDF: 24 lowercase base32 characters.
+pub const DERIVED_PASSWORD_PROFILE: PasswordProfile = PasswordProfile {
+    length: 24,
+    charset: b"abcdefghijklmnopqrstuvwxyz234567",
+};
+
+impl PasswordProfile {
+    /// Return true only for an exact match. Never shorten a value to fit.
+    #[must_use]
+    pub fn accepts(&self, value: &str) -> bool {
+        value.len() == self.length && value.bytes().all(|byte| self.charset.contains(&byte))
+    }
 }
 
 /// Vendors with polling support. Each model declares its other capabilities.
@@ -46,6 +70,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: false,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "mikrotik",
@@ -56,6 +81,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: false,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "tachyon",
@@ -66,6 +92,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "tachyon",
@@ -76,6 +103,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: true,
         supports_firmware: true,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "tachyon",
@@ -86,6 +114,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: true,
         supports_firmware: true,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "tachyon",
@@ -96,6 +125,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: true,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     // Preliminary: read-only until lab proof on this exact model.
     ModelSpec {
@@ -107,6 +137,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     // Preliminary: read-only until lab proof on this exact model.
     ModelSpec {
@@ -118,6 +149,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     // Preliminary: read-only until lab proof on this exact model.
     ModelSpec {
@@ -129,6 +161,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "cambium",
@@ -139,6 +172,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: true,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "cambium",
@@ -149,6 +183,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -159,6 +194,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -169,6 +205,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: false,
+        supports_password_rotation: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -179,6 +216,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_snmp_location: true,
         supports_config_write: false,
         supports_firmware: true,
+        supports_password_rotation: false,
     },
 ];
 
@@ -215,13 +253,22 @@ pub fn is_supported_tachyon_write_model(model: &str) -> bool {
     find_model("tachyon", model).is_some_and(|spec| spec.supports_config_write)
 }
 
+/// Return the password profile for a model that may rotate its password.
+/// Fail closed: unregistered or unproven models return `None`.
+#[must_use]
+pub fn password_profile(vendor: &str, model: &str) -> Option<PasswordProfile> {
+    find_model(vendor, model)
+        .filter(|spec| spec.supports_password_rotation)
+        .map(|_| DERIVED_PASSWORD_PROFILE)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::{
-        SUPPORTED_MODELS, SUPPORTED_VENDORS, find_model, is_supported_tachyon_write_model,
-        is_supported_vendor, models_for_vendor,
+        DERIVED_PASSWORD_PROFILE, SUPPORTED_MODELS, SUPPORTED_VENDORS, find_model,
+        is_supported_tachyon_write_model, is_supported_vendor, models_for_vendor, password_profile,
     };
     use crate::queue::poll::poll_sql;
     use crate::read_contract::Role;
@@ -435,5 +482,26 @@ mod tests {
         assert_eq!(models_for_vendor("cambium").count(), 2);
         assert_eq!(models_for_vendor("ubiquiti").count(), 3);
         assert_eq!(models_for_vendor("bogus").count(), 0);
+    }
+
+    #[test]
+    fn password_rotation_stays_off_until_lab_proof() {
+        assert!(
+            SUPPORTED_MODELS
+                .iter()
+                .all(|spec| !spec.supports_password_rotation)
+        );
+        assert_eq!(password_profile("tachyon", "TNA-301"), None);
+        assert_eq!(password_profile("tachyon", "TNA-999"), None);
+        let profile = DERIVED_PASSWORD_PROFILE;
+        assert!(profile.accepts("bwmo7lq7sovipqvxjawnmxtg"));
+        for rejected in [
+            "bwmo7lq7sovipqvxjawnmxt",
+            "bwmo7lq7sovipqvxjawnmxtgx",
+            "Bwmo7lq7sovipqvxjawnmxtg",
+            "bwmo7lq7sovipqvxjawnmxt1",
+        ] {
+            assert!(!profile.accepts(rejected), "{rejected}");
+        }
     }
 }

@@ -1,0 +1,515 @@
+use std::path::Path;
+
+use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+use super::*;
+use crate::{
+    auth::Admin,
+    bootstrap::{inventory::Inventory, storage::MIGRATIONS},
+};
+
+pub(crate) const ROTATION_TEST_MODEL: &str = "rotation-fixture";
+pub(crate) const OLD_MARKER: &str = "old-password-marker";
+const SERIAL: &str = "SN-FIXTURE-0001";
+
+async fn pool(path: &Path) -> SqlitePool {
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(path.join("manager.db"))
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    MIGRATIONS.run(&pool).await.unwrap();
+    pool
+}
+
+async fn open(root: &TempDir) -> SecretStore {
+    SecretStore::open(
+        pool(root.path()).await,
+        root.path().join("keys"),
+        root.path().join("backups"),
+    )
+    .await
+    .unwrap()
+}
+
+pub(crate) async fn fixture() -> (TempDir, SecretStore) {
+    let (root, store, _key) = fixture_with_key().await;
+    (root, store)
+}
+
+pub(crate) async fn fixture_with_key() -> (TempDir, SecretStore, zeroize::Zeroizing<String>) {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(&root).await;
+    let key = store.setup(false).await.unwrap();
+    store.verify(&key, &Admin::for_test()).await.unwrap();
+    let login = format!(r#"{{"username":"admin","password":"{OLD_MARKER}"}}"#);
+    let version = store.stage_secret("radio", login.as_bytes()).await.unwrap();
+    store.verify_secret("radio", version).await.unwrap();
+    sqlx::query(
+        "INSERT INTO sites (id, name) VALUES (1, 'lab');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version,
+                              pinned_fingerprint, verified_serial, firmware_version)
+         VALUES (1, '127.0.0.1', 1, 'tachyon', ?, 'ap', 'radio', 1, zeroblob(32), ?, '1.12.3')",
+    )
+    .bind(ROTATION_TEST_MODEL)
+    .bind(SERIAL)
+    .execute(&store.database)
+    .await
+    .unwrap();
+    (root, store, key)
+}
+
+pub(crate) fn request(budget: i64) -> RotationRequest<'static> {
+    RotationRequest {
+        device_id: 1,
+        restore_epoch: 0,
+        probe_budget: budget,
+        actor: "test-admin",
+    }
+}
+
+async fn scalar(store: &SecretStore, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(&store.database)
+        .await
+        .unwrap()
+}
+
+pub(crate) async fn expected_password(store: &SecretStore, version: i64) -> String {
+    let seed_id: String = sqlx::query_scalar("SELECT seed_id FROM password_kdf_seeds")
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+    let seed = store.local_seed(&seed_id).await.unwrap();
+    seed.derive(SERIAL, ADMIN_PURPOSE, version)
+        .await
+        .unwrap()
+        .expose()
+        .to_owned()
+}
+
+pub(crate) async fn staged_password(store: &SecretStore, version: i64) -> String {
+    let login = store
+        .secret_for_device("radio", Some(version))
+        .await
+        .unwrap();
+    let login: serde_json::Value = serde_json::from_slice(&login).unwrap();
+    assert_eq!(login["username"], "admin");
+    login["password"].as_str().unwrap().to_owned()
+}
+
+async fn audit_text(store: &SecretStore) -> String {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT action, detail_json FROM audit_events ORDER BY id")
+            .fetch_all(&store.database)
+            .await
+            .unwrap();
+    format!("{rows:?}")
+}
+
+#[tokio::test]
+async fn staging_keeps_old_pointer_and_locks_the_device() {
+    let (_root, store) = fixture().await;
+    let revision = scalar(&store, "SELECT poll_revision FROM devices").await;
+    let fence = store.stage_password_rotation(&request(2)).await.unwrap();
+    assert_eq!((fence.old_secret_version, fence.new_secret_version), (1, 2));
+
+    assert_eq!(
+        scalar(&store, "SELECT secret_version FROM devices").await,
+        1
+    );
+    assert_eq!(
+        scalar(&store, "SELECT poll_revision FROM devices").await,
+        revision + 1
+    );
+    let (state, slot, purpose, old, new): (String, String, String, Option<i64>, i64) =
+        sqlx::query_as(
+            "SELECT state, slot, purpose, old_version, new_version FROM password_rotations",
+        )
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(
+        (state.as_str(), slot.as_str(), purpose.as_str(), old, new),
+        ("staged", SERIAL, "admin", None, 1)
+    );
+    let password = staged_password(&store, 2).await;
+    assert_eq!(password, expected_password(&store, 1).await);
+    assert_eq!(password.len(), 24);
+    let old: serde_json::Value =
+        serde_json::from_slice(&store.secret_for_device("radio", None).await.unwrap()).unwrap();
+    assert_eq!(old["password"], OLD_MARKER);
+
+    let audit = audit_text(&store).await;
+    assert!(audit.contains("password_rotation.staged"));
+    assert!(!audit.contains(&password));
+
+    assert!(matches!(
+        store.stage_password_rotation(&request(2)).await,
+        Err(RotationError::Unresolved)
+    ));
+    assert_eq!(
+        scalar(&store, "SELECT last_version FROM password_kdf_versions").await,
+        1
+    );
+    assert!(store.stage_secret("radio", b"{}").await.is_err());
+    for sql in [
+        "UPDATE devices SET ip = '127.0.0.2'",
+        "UPDATE devices SET secret_version = 2",
+        "DELETE FROM devices",
+    ] {
+        assert!(
+            sqlx::query(sql).execute(&store.database).await.is_err(),
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn staging_rejects_unproven_models_stale_epochs_and_unverified_devices() {
+    let (_root, store) = fixture().await;
+    sqlx::query("UPDATE devices SET model = 'TNA-301'")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.stage_password_rotation(&request(2)).await,
+        Err(RotationError::Password(PasswordError::UnsupportedProfile))
+    ));
+    sqlx::query("UPDATE devices SET model = ?")
+        .bind(ROTATION_TEST_MODEL)
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let stale = RotationRequest {
+        restore_epoch: 5,
+        ..request(2)
+    };
+    assert!(matches!(
+        store.stage_password_rotation(&stale).await,
+        Err(RotationError::Stale)
+    ));
+    sqlx::query("UPDATE devices SET firmware_version = NULL")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.stage_password_rotation(&request(2)).await,
+        Err(RotationError::Unverified)
+    ));
+    assert_eq!(
+        scalar(&store, "SELECT count(*) FROM password_rotations").await,
+        0
+    );
+    assert_eq!(
+        scalar(&store, "SELECT count(*) FROM password_kdf_versions").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn versions_are_never_reused_after_no_effect() {
+    let (_root, store) = fixture().await;
+    let first = store.stage_password_rotation(&request(2)).await.unwrap();
+    let first_password = staged_password(&store, first.new_secret_version).await;
+    assert!(matches!(
+        store.commit_password_no_effect(&first, "system").await,
+        Err(RotationError::Stale)
+    ));
+    store
+        .mark_password_dispatched(&first, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_no_effect(&first, "system")
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&store, "SELECT secret_version FROM devices").await,
+        1
+    );
+    assert_eq!(
+        scalar(&store, "SELECT count(*) FROM secret_versions WHERE secret_id = 'radio' AND version = 2 AND state = 'retired'").await,
+        1
+    );
+
+    let second = store.stage_password_rotation(&request(2)).await.unwrap();
+    assert_eq!(second.new_secret_version, 3);
+    assert_ne!(staged_password(&store, 3).await, first_password);
+    store
+        .mark_password_dispatched(&second, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_cutover(&second, "system")
+        .await
+        .unwrap();
+
+    let third = store.stage_password_rotation(&request(2)).await.unwrap();
+    let versions: (Option<i64>, i64) =
+        sqlx::query_as("SELECT old_version, new_version FROM password_rotations WHERE id = ?")
+            .bind(third.id)
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(versions, (Some(2), 3));
+}
+
+/// An audit failure rolls back the whole cutover: pointer, rotation state and NEW.
+async fn assert_failed_audit_rolls_back_cutover(store: &SecretStore, fence: &RotationFence) {
+    sqlx::query(
+        "CREATE TRIGGER reject_audit BEFORE INSERT ON audit_events
+         BEGIN SELECT RAISE(ABORT, 'test audit failure'); END",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    assert!(
+        store
+            .commit_password_cutover(fence, "system")
+            .await
+            .is_err()
+    );
+    assert_eq!(scalar(store, "SELECT secret_version FROM devices").await, 1);
+    assert_eq!(
+        scalar(
+            store,
+            "SELECT count(*) FROM password_rotations WHERE state = 'dispatched'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            store,
+            "SELECT count(*) FROM secret_versions WHERE secret_id = 'radio' AND state = 'pending'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn cutover_is_fenced_atomic_and_keeps_retired_old() {
+    let (_root, store) = fixture().await;
+    let fence = store.stage_password_rotation(&request(2)).await.unwrap();
+    let old_ciphertext: String = sqlx::query_scalar(
+        "SELECT ciphertext FROM secret_versions WHERE secret_id = 'radio' AND version = 1",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.commit_password_cutover(&fence, "system").await,
+        Err(RotationError::Stale)
+    ));
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    for stale in [
+        RotationFence {
+            old_secret_version: 2,
+            ..fence.clone()
+        },
+        RotationFence {
+            restore_epoch: 1,
+            ..fence.clone()
+        },
+    ] {
+        assert!(matches!(
+            store.commit_password_cutover(&stale, "system").await,
+            Err(RotationError::Stale)
+        ));
+    }
+    assert_failed_audit_rolls_back_cutover(&store, &fence).await;
+    sqlx::query("DROP TRIGGER reject_audit")
+        .execute(&store.database)
+        .await
+        .unwrap();
+
+    let revision = scalar(&store, "SELECT poll_revision FROM devices").await;
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&store, "SELECT secret_version FROM devices").await,
+        2
+    );
+    assert_eq!(
+        scalar(&store, "SELECT poll_revision FROM devices").await,
+        revision + 1
+    );
+    let states: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT version, state, ciphertext FROM secret_versions WHERE secret_id = 'radio' ORDER BY version",
+    )
+    .fetch_all(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(states[0].1, "retired");
+    assert_eq!(states[0].2, old_ciphertext);
+    assert_eq!(states[1].1, "verified");
+    let current: serde_json::Value =
+        serde_json::from_slice(&store.secret_for_device("radio", None).await.unwrap()).unwrap();
+    assert_eq!(current["password"], expected_password(&store, 1).await);
+    assert!(
+        audit_text(&store)
+            .await
+            .contains("password_rotation.succeeded")
+    );
+    assert!(matches!(
+        store.commit_password_cutover(&fence, "system").await,
+        Err(RotationError::Stale)
+    ));
+    // The terminal state releases the quarantine locks.
+    sqlx::query("UPDATE devices SET ip = '127.0.0.2'")
+        .execute(&store.database)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn probe_budget_and_cooldown_survive_restart() {
+    let (root, store) = fixture().await;
+    let fence = store.stage_password_rotation(&request(2)).await.unwrap();
+    assert!(matches!(
+        store.reserve_probe_attempt(&fence, 3600).await,
+        Err(RotationError::Stale)
+    ));
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    assert_eq!(store.reserve_probe_attempt(&fence, 3600).await.unwrap(), 1);
+    assert!(matches!(
+        store.reserve_probe_attempt(&fence, 3600).await,
+        Err(RotationError::Cooldown)
+    ));
+    store.database.close().await;
+    drop(store);
+
+    let store = open(&root).await;
+    assert!(matches!(
+        store.reserve_probe_attempt(&fence, 3600).await,
+        Err(RotationError::Cooldown)
+    ));
+    let rewind = "UPDATE password_rotations SET next_probe_at = unixepoch() - 1";
+    sqlx::query(rewind).execute(&store.database).await.unwrap();
+    assert_eq!(store.reserve_probe_attempt(&fence, 3600).await.unwrap(), 2);
+    sqlx::query(rewind).execute(&store.database).await.unwrap();
+    assert!(matches!(
+        store.reserve_probe_attempt(&fence, 3600).await,
+        Err(RotationError::BudgetExhausted)
+    ));
+    assert_eq!(
+        scalar(&store, "SELECT probe_attempts_used FROM password_rotations").await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn quarantine_skips_polls_until_the_rotation_resolves() {
+    let (_root, store) = fixture().await;
+    let fence = store.stage_password_rotation(&request(2)).await.unwrap();
+    sqlx::query("UPDATE devices SET model = 'TNA-301'")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let inventory = Inventory::new(store.clone(), watch::channel(()).0);
+    let revision = scalar(&store, "SELECT poll_revision FROM devices").await;
+    let polled = |inventory: Inventory| async move {
+        (
+            inventory.due_polls(0).await.unwrap().len(),
+            inventory.poll_device(1, revision).await.unwrap().is_some(),
+            inventory.pollable_target_count().await.unwrap(),
+        )
+    };
+    assert_eq!(polled(inventory.clone()).await, (0, false, 0));
+
+    // An expired lease or cooldown never releases the quarantine.
+    sqlx::query("UPDATE password_rotations SET state = 'recovery_pending', next_probe_at = 0")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(polled(inventory.clone()).await, (0, false, 0));
+
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    let revision = scalar(&store, "SELECT poll_revision FROM devices").await;
+    assert_eq!(inventory.due_polls(0).await.unwrap().len(), 1);
+    assert!(inventory.poll_device(1, revision).await.unwrap().is_some());
+    assert_eq!(inventory.pollable_target_count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn cpe_radio_mac_lookup_skips_quarantined_devices() {
+    let (_root, store) = fixture().await;
+    let version = store
+        .stage_secret("cpe", br#"{"username":"admin","password":"x"}"#)
+        .await
+        .unwrap();
+    store.verify_secret("cpe", version).await.unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id,
+                              secret_id, secret_version, pinned_fingerprint,
+                              verified_serial, firmware_version)
+         VALUES (2, '127.0.0.3', 1, 'tachyon', ?, 'cpe', 1, 'cpe', ?, zeroblob(32), 'SN-CPE', '1.12.3');
+         INSERT INTO device_radio_macs (device_id, mac) VALUES (2, 'aa:bb:cc:dd:ee:ff')",
+    )
+    .bind(ROTATION_TEST_MODEL)
+    .bind(version)
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let inventory = Inventory::new(store.clone(), watch::channel(()).0);
+    let found = || inventory.cpe_candidates_by_radio_mac("aa:bb:cc:dd:ee:ff");
+    assert_eq!(found().await.unwrap().len(), 1);
+    let fence = store
+        .stage_password_rotation(&RotationRequest {
+            device_id: 2,
+            ..request(2)
+        })
+        .await
+        .unwrap();
+    assert!(found().await.unwrap().is_empty());
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_no_effect(&fence, "system")
+        .await
+        .unwrap();
+    assert_eq!(found().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rotated_since_last_backup_counts_cutovers_after_the_export() {
+    let (_root, store) = fixture().await;
+    assert_eq!(store.rotated_since_last_backup().await.unwrap(), 0);
+    let fence = store.stage_password_rotation(&request(2)).await.unwrap();
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    assert_eq!(store.rotated_since_last_backup().await.unwrap(), 1);
+    sqlx::query(
+        "INSERT INTO audit_events (actor, request_id, action, target, at)
+         VALUES ('admin', 'r', 'backup.ready', '1', unixepoch() + 10)",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(store.rotated_since_last_backup().await.unwrap(), 0);
+}

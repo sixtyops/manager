@@ -165,6 +165,15 @@ struct Device {
     pin_transport: Transport,
     #[sqlx(default)]
     pinned: bool,
+    /// Ordinary polls and backups skip the device until the rotation resolves.
+    #[sqlx(default)]
+    credential_rotation_pending: bool,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_rotation_reason: Option<String>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_rotation_since: Option<i64>,
 }
 
 enum Change {
@@ -227,9 +236,14 @@ impl Inventory {
                               AND trim(d.observed_snmp_location) <> ''
                               AND lower(trim(st.name)) <> 'unassigned'
                               AND lower(trim(d.observed_snmp_location)) <> lower(trim(st.name))
-                         THEN 1 ELSE 0 END AS snmp_location_mismatch
+                         THEN 1 ELSE 0 END AS snmp_location_mismatch,
+                    r.id IS NOT NULL AS credential_rotation_pending,
+                    r.state AS credential_rotation_reason,
+                    r.created_at AS credential_rotation_since
              FROM inventory_device_state s JOIN devices d ON d.id = s.id
              JOIN sites st ON st.id = d.site_id
+             LEFT JOIN password_rotations r ON r.device_id = d.id
+                 AND r.state IN ('staged', 'dispatched', 'recovery_pending')
              WHERE s.role = ? AND (? IS NULL OR s.site_id = ?) ORDER BY s.id LIMIT ? OFFSET ?",
         )
         .bind(role)

@@ -75,6 +75,52 @@ async fn router_role_blocks_manual_and_scheduled_radio_backups() {
 }
 
 #[tokio::test]
+async fn unresolved_password_rotation_blocks_manual_and_scheduled_backups() {
+    let (_directory, pool, backups) = fixture().await;
+    sqlx::query("UPDATE devices SET pin_approved_at = 0 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let new_version = backups
+        .store
+        .stage_secret("test-radio", b"{}")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO password_rotations
+            (device_id, secret_id, old_secret_version, new_secret_version, source, seed_id, slot,
+             purpose, new_version, state, pinned_fingerprint, expected_model, expected_role,
+             expected_serial, expected_firmware, restore_epoch, probe_budget, created_by)
+         VALUES (1, 'test-radio', 1, ?, 'local', 'local-test', 'test', 'admin', 1,
+                 'recovery_pending', zeroblob(32), 'TNA-301', 'ap', 'test', '1.12.3', 0, 0, 'test')",
+    )
+    .bind(new_version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let selected = || async {
+        (
+            target(&mut pool.acquire().await.unwrap(), ip)
+                .await
+                .unwrap()
+                .is_some(),
+            !backups
+                .due_backups(0, clock().utc_ms)
+                .await
+                .unwrap()
+                .is_empty(),
+        )
+    };
+    assert_eq!(selected().await, (false, false));
+    sqlx::query("UPDATE password_rotations SET state = 'cancelled', resolved_at = unixepoch()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(selected().await, (true, true));
+}
+
+#[tokio::test]
 async fn registry_backup_support_selects_manual_and_scheduled_targets() {
     let (_directory, pool, backups) = fixture().await;
     let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
