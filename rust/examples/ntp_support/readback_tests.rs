@@ -15,6 +15,7 @@ use rustls::{
 use tokio::{net::TcpListener, task::JoinSet};
 
 const FIRMWARE: &str = "1.15.2 rev 55273";
+const NORMALIZED_FIRMWARE: &str = "1.15.2.55273";
 const SERIAL: &str = "FAKE-TACHYON-NTP";
 const BASELINE: &str = "time.old.example";
 const DESIRED: &str = "time.new.example";
@@ -28,22 +29,23 @@ struct FakeAp {
 }
 
 #[tokio::test]
-async fn timed_out_dry_run_stays_reserved_until_resume_verifies_the_desired_document()
--> Result<(), Error> {
-    exercise_bench(false).await
+async fn timed_out_dry_run_with_revision_firmware_verifies_without_retry() -> Result<(), Error> {
+    exercise_bench(false, FIRMWARE).await
 }
 
 #[tokio::test]
-async fn exhausted_readback_leaves_the_attempt_open_for_resume() -> Result<(), Error> {
-    exercise_bench(true).await
+async fn exhausted_readback_with_normalized_firmware_leaves_attempt_open_for_resume()
+-> Result<(), Error> {
+    exercise_bench(true, NORMALIZED_FIRMWARE).await
 }
 
-async fn exercise_bench(block_reads: bool) -> Result<(), Error> {
+async fn exercise_bench(block_reads: bool, firmware: &str) -> Result<(), Error> {
     let directory = tempfile::tempdir()?;
     let home = directory.path().canonicalize()?;
     let (tls, pin) = tls_config(&home)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let input = fixture_input(&home, listener.local_addr()?, pin)?;
+    let mut input = fixture_input(&home, listener.local_addr()?, pin)?;
+    input.firmware = firmware.into();
     let mut document: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/tachyon/management_zone_dhcp.json"
     ))?;
@@ -60,7 +62,8 @@ async fn exercise_bench(block_reads: bool) -> Result<(), Error> {
     server.spawn(serve_fake(listener, tls, Arc::clone(&ap)));
 
     let progress = Progress::new();
-    let result = run(&input, Command::RecoverTo, &progress).await;
+    let result = run(&mut input, Command::RecoverTo, &progress).await;
+    assert_eq!(input.firmware, NORMALIZED_FIRMWARE);
     let plan: Plan = serde_json::from_reader(File::open(input.workspace.join("plan.json"))?)?;
     let database =
         bootstrap::storage::Database::open(&input.workspace.join("data/manager.db")).await?;
@@ -69,24 +72,44 @@ async fn exercise_bench(block_reads: bool) -> Result<(), Error> {
         let status = status.ok_or_else(|| io::Error::other("Missing fixture job"))?;
         Ok(status.0["attempt"].clone())
     };
-    let error = result.unwrap_err();
-    let message = progress.failure_message(error.as_ref());
-    let expected = if block_reads {
-        "verify dry run readback (InvalidResponse)"
-    } else {
-        "dry run (Deadline)"
-    };
-    assert!(message.contains(expected), "{message}");
-    assert!(progress.resume_available.get());
     let pending = attempt().await?;
-    assert_eq!(pending["state"], "recovery_pending");
-    assert_eq!(
-        ap.lock().unwrap().failed_reads,
-        if block_reads { 3 } else { 1 }
-    );
+    if block_reads {
+        let error = result.unwrap_err();
+        let message = progress.failure_message(error.as_ref());
+        assert!(
+            message.contains("verify dry run readback (InvalidResponse)"),
+            "{message}"
+        );
+        assert!(progress.resume_available.get());
+        assert_eq!(pending["state"], "recovery_pending");
+        assert_eq!(ap.lock().unwrap().failed_reads, 3);
+    } else {
+        result?;
+        assert_eq!(pending["state"], "succeeded");
+        assert_eq!(ap.lock().unwrap().failed_reads, 1);
+    }
     ap.lock().unwrap().block_reads = false;
 
-    run(&input, Command::Resume, &Progress::new()).await?;
+    for mismatch in ["1.15.2 rev 55274", "1.15.2.55274", "1.15.2 rev 055273", ""] {
+        input.firmware = mismatch.into();
+        let progress = Progress::new();
+        let error = run(&mut input, Command::Resume, &progress)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("input differs from the saved bench plan")
+        );
+        assert_eq!(ap.lock().unwrap().posts, ["/cgi.lua/config?dry_run=true"]);
+        assert_eq!(attempt().await?, pending);
+    }
+    input.firmware = if firmware == FIRMWARE {
+        NORMALIZED_FIRMWARE.into()
+    } else {
+        FIRMWARE.into()
+    };
+    run(&mut input, Command::Resume, &Progress::new()).await?;
     let resolved = attempt().await?;
     assert_eq!(resolved["id"], pending["id"]);
     assert_eq!(resolved["state"], "succeeded");
@@ -114,7 +137,7 @@ async fn exercise_applied_dry_run_failure(
     let home = directory.path().canonicalize()?;
     let (tls, pin) = tls_config(&home)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let input = fixture_input(&home, listener.local_addr()?, pin)?;
+    let mut input = fixture_input(&home, listener.local_addr()?, pin)?;
     let mut document: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/tachyon/management_zone_dhcp.json"
     ))?;
@@ -131,7 +154,7 @@ async fn exercise_applied_dry_run_failure(
     let _ = reply;
     let mut server = JoinSet::new();
     server.spawn(serve_fake(listener, tls, Arc::clone(&ap)));
-    run(&input, Command::RecoverTo, &Progress::new()).await?;
+    run(&mut input, Command::RecoverTo, &Progress::new()).await?;
     let plan: Plan = serde_json::from_reader(File::open(input.workspace.join("plan.json"))?)?;
     let database =
         bootstrap::storage::Database::open(&input.workspace.join("data/manager.db")).await?;
