@@ -15,6 +15,7 @@ use crate::{recovery::SecretStore, snapshots::SnapshotError};
 
 use super::{Action, MAX_EVIDENCE_AGE_MS, Managed, Observed, ObservedSource, Status, classify};
 use crate::auth::standards::capability::ChangeClass;
+use crate::snapshots::extract_standard as extract;
 
 #[derive(FromRow)]
 struct Device {
@@ -292,76 +293,6 @@ fn effective_assignments<'a>(device: &Device, all: &'a [Assignment]) -> Vec<&'a 
     best.into_values()
         .map(|(assignment, _)| assignment)
         .collect()
-}
-
-fn extract(vendor: &str, field: &str, config: &Value) -> Option<Value> {
-    let (root, value) = if let Some(native) = config.get("native") {
-        (native, native)
-    } else {
-        (config, config)
-    };
-    let vendor = vendor.to_ascii_lowercase();
-    let path = match (vendor.as_str(), field) {
-        ("tachyon", "ntp") => "/services/ntp/servers/0",
-        ("tachyon", "syslog")
-            if value.pointer("/services/remote_syslog/enabled") != Some(&Value::Bool(false)) =>
-        {
-            "/services/remote_syslog/server"
-        }
-        ("tachyon", "snmp")
-            if value.pointer("/services/snmp/enabled") != Some(&Value::Bool(false))
-                && value.pointer("/services/snmp/v2/ro/enabled") != Some(&Value::Bool(false)) =>
-        {
-            "/services/snmp/v2/ro/community"
-        }
-        ("cambium", "ntp") => {
-            return nonempty(
-                root.get("systemNtpServerPrimaryIP")
-                    .or_else(|| root.pointer("/device_props/systemNtpServerPrimaryIP")),
-            );
-        }
-        ("cambium", "syslog")
-            if root
-                .get("syslogServerTypeFirst")
-                .or_else(|| root.pointer("/device_props/syslogServerTypeFirst"))
-                .and_then(Value::as_str)
-                != Some("0") =>
-        {
-            return nonempty(
-                root.get("syslogServerIPFirst")
-                    .or_else(|| root.pointer("/device_props/syslogServerIPFirst")),
-            );
-        }
-        ("cambium", "snmp") => {
-            return nonempty(
-                root.get("snmpReadOnlyCommunity")
-                    .or_else(|| root.pointer("/device_props/snmpReadOnlyCommunity")),
-            );
-        }
-        ("ubiquiti", "ntp")
-            if root.pointer("/services/ntpClient/enabled") != Some(&Value::Bool(false)) =>
-        {
-            "/services/ntpClient/server"
-        }
-        ("ubiquiti", "syslog")
-            if root.pointer("/services/systemLog/enabled") != Some(&Value::Bool(false)) =>
-        {
-            "/services/systemLog/remoteIp"
-        }
-        ("ubiquiti", "snmp")
-            if root.pointer("/services/snmpAgent/enabled") != Some(&Value::Bool(false)) =>
-        {
-            "/services/snmpAgent/community"
-        }
-        _ => return None,
-    };
-    nonempty(value.pointer(path))
-}
-
-fn nonempty(value: Option<&Value>) -> Option<Value> {
-    value
-        .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        .cloned()
 }
 
 fn response(items: Vec<Item>, filters: &Filters) -> Response {
