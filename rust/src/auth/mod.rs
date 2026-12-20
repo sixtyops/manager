@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, broadcast};
 use limits::Limits;
 pub(crate) use settings::{parse_slack_webhook, slack_webhook};
 pub(crate) use socket::SocketSession;
-pub(crate) use web::{Submission, router, standards};
+pub(crate) use web::{Submission, active_https_admin, router, standards};
 
 const SESSION_TTL: i64 = 86_400;
 const EXPIRED_SESSION_BATCH: i64 = 100;

@@ -13,7 +13,9 @@ use sqlx::{Row, SqliteConnection};
 use thiserror::Error;
 use url::Url;
 
-pub(crate) use web::{Verify, admin_router, authorize_passkey_policy, operator_router};
+pub(crate) use web::{
+    Verify, admin_router, authorize_passkey_policy, operator_router, reveal_router,
+};
 
 pub(crate) const REQUIRE_HARDWARE_KEY: &str = "arming.require_hardware_key";
 pub(crate) const DEV_BENCH_USERNAME: &str = "dev-bench";

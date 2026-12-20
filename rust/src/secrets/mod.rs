@@ -135,6 +135,27 @@ impl SecretStore {
         let mut tx = self.database.begin().await?;
         let (active_generation, keyring) = self.verified_keyring(&mut tx).await?;
         drop(read_slot);
+        let secret = Self::read_secret_in(
+            &mut tx,
+            id,
+            pending_version,
+            exact_version,
+            quarantine,
+            (active_generation, &keyring),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(secret)
+    }
+
+    pub(crate) async fn read_secret_in(
+        tx: &mut SqliteConnection,
+        id: &str,
+        pending_version: Option<i64>,
+        exact_version: Option<i64>,
+        quarantine: bool,
+        (active_generation, keyring): (i64, &MultiFernet),
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
         let (version, generation, token): (i64, i64, String) = sqlx::query_as(
             "SELECT version, generation, ciphertext FROM secret_versions WHERE secret_id = ?
              AND ((? IS NULL AND state = 'verified') OR (version = ? AND state = 'pending'
@@ -154,11 +175,10 @@ impl SecretStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::Unavailable)?;
-        tx.commit().await?;
         if generation != active_generation {
             return Err(StoreError::Authentication);
         }
-        decrypt_secret(&keyring, id, version, generation, &token)
+        decrypt_secret(keyring, id, version, generation, &token)
     }
 }
 

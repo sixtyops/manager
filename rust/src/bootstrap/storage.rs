@@ -20,6 +20,31 @@ pub(crate) static MIGRATIONS: Migrator = sqlx::migrate!();
 #[derive(Clone)]
 pub(crate) struct Database(SqlitePool);
 
+// TEMP guards apply to Manager connections without changing the backup schema.
+// On first startup migrate() discards the connection that creates audit_events.
+pub(crate) fn manager_pool_options() -> SqlitePoolOptions {
+    SqlitePoolOptions::new().after_connect(|conn, _| Box::pin(async move {
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='audit_events')",
+        ).fetch_one(&mut *conn).await?;
+        if ready {
+            sqlx::query(
+                "CREATE TEMP TRIGGER preserve_reveal BEFORE UPDATE ON main.audit_events
+                   WHEN OLD.action='secret.revealed' OR EXISTS (
+                     SELECT 1 FROM audit_events WHERE id=NEW.id AND action='secret.revealed')
+                   BEGIN SELECT RAISE(ABORT,'immutable reveal'); END;
+                 CREATE TEMP TRIGGER keep_reveal BEFORE DELETE ON main.audit_events
+                   WHEN OLD.action='secret.revealed'
+                   BEGIN SELECT RAISE(ABORT,'immutable reveal'); END;
+                 CREATE TEMP TRIGGER prevent_reveal_replace BEFORE INSERT ON main.audit_events
+                   WHEN EXISTS (SELECT 1 FROM audit_events WHERE id=NEW.id AND action='secret.revealed')
+                   BEGIN SELECT RAISE(ABORT,'immutable reveal'); END;",
+            ).execute(conn).await?;
+        }
+        Ok(())
+    }))
+}
+
 impl Database {
     pub(crate) async fn open(path: &Path) -> Result<Self, StartupError> {
         prepare_database_path(path)
@@ -29,7 +54,7 @@ impl Database {
             .filename(path)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
-        let database = SqlitePoolOptions::new()
+        let database = manager_pool_options()
             .max_connections(4)
             .connect_with(options)
             .await
@@ -136,6 +161,29 @@ async fn prepare_database_path(_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reveal_events_are_immutable_on_manager_connections() -> sqlx::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let path = workspace.path().join("data/manager.db");
+        let db = Database::open(&path).await.unwrap();
+        sqlx::query(
+            "INSERT INTO audit_events(id,request_id,action) VALUES(1,'test','secret.revealed')",
+        )
+        .execute(db.pool())
+        .await?;
+        let reopened = Database::open(&path).await.unwrap();
+        for pool in [db.pool(), reopened.pool()] {
+            for statement in [
+                "UPDATE audit_events SET detail_json='{}' WHERE id=1",
+                "DELETE FROM audit_events WHERE id=1",
+                "INSERT OR REPLACE INTO audit_events(id,request_id,action) VALUES(1,'test','write')",
+            ] {
+                assert!(sqlx::query(statement).execute(pool).await.is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]

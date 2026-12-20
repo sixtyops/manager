@@ -192,6 +192,7 @@ pub async fn serve_with_backup_clock(
                 .merge(crate::admission::failure_hold_router(queue_pool.clone()))
                 .merge(crate::stop::write_router(queue_pool.clone()))
                 .merge(crate::firmware::router(firmware.clone()))
+                .merge(arming::reveal_router(recovery.clone(), &public_origin))
                 .merge(arming::admin_router(
                     database.pool().clone(),
                     &public_origin,

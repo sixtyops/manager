@@ -13,7 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{SqliteConnection, SqlitePool, sqlite::SqlitePoolOptions};
+use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::watch;
 
 pub(crate) mod audit;
@@ -70,7 +70,7 @@ impl Service {
             .as_ref()
             .clone()
             .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
+        let pool = crate::bootstrap::storage::manager_pool_options()
             .max_connections(2)
             .connect_with(options)
             .await?;

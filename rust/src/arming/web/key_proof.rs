@@ -76,6 +76,22 @@ pub(super) async fn authorize_key_change(
     input: Option<Verify>,
 ) -> Result<(), AuthError> {
     let input = input.ok_or(AuthError::ArmingKeyProofRequired)?;
+    authorize_scoped(tx, origin, uid, Scope::Key(operation), &input).await?;
+    Ok(())
+}
+
+pub(super) enum Scope {
+    Key(KeyOperation),
+    Reveal([u8; 32]),
+}
+
+pub(super) async fn authorize_scoped(
+    tx: &mut SqliteConnection,
+    origin: &Url,
+    uid: i64,
+    scope: Scope,
+    input: &Verify,
+) -> Result<i64, AuthError> {
     let decode = |value: &str| {
         URL_SAFE_NO_PAD
             .decode(value)
@@ -83,7 +99,7 @@ pub(super) async fn authorize_key_change(
     };
     let credential = decode(&input.credential_id)?;
     let row = sqlx::query(
-        "SELECT c.challenge,k.id,k.public_key_sec1,k.sign_count \
+        "SELECT c.challenge,k.id,k.public_key_sec1,k.sign_count,k.user_id,k.hardware_attested \
          FROM arming_challenges c JOIN hardware_keys k ON k.credential_id=? \
          WHERE c.id=? AND c.user_id=? AND c.purpose='register' AND c.window_key=? \
            AND c.used_at IS NULL AND c.expires_at>unixepoch() \
@@ -92,24 +108,38 @@ pub(super) async fn authorize_key_change(
     .bind(credential)
     .bind(input.challenge_id)
     .bind(uid)
-    .bind(operation.scope())
+    .bind(match &scope {
+        Scope::Key(operation) => operation.scope(),
+        Scope::Reveal(_) => "secret.revealed".into(),
+    })
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(AuthError::ArmingKeyProofRequired)?;
     let challenge: Vec<u8> = row.try_get("challenge")?;
+    let auth_data = decode(&input.authenticator_data)?;
+    if let Scope::Reveal(digest) = scope
+        && (challenge.get(32..) != Some(digest.as_slice())
+            || row.try_get::<i64, _>("user_id")? != uid
+            || !row.try_get::<bool, _>("hardware_attested")?
+            || auth_data
+                .get(32)
+                .is_none_or(|flags| flags & super::BACKUP_ELIGIBLE != 0))
+    {
+        return Err(AuthError::ArmingKeyProofRequired);
+    }
     let public_key: Vec<u8> = row.try_get("public_key_sec1")?;
     let count = verify_assertion(
         origin,
         &challenge,
         &decode(&input.client_data_json)?,
-        &decode(&input.authenticator_data)?,
+        &auth_data,
         &decode(&input.signature)?,
         &public_key,
         row.try_get("sign_count")?,
     )
     .map_err(|_| AuthError::ArmingKeyProofRequired)?;
     let used = sqlx::query(
-        "UPDATE arming_challenges SET used_at=unixepoch() WHERE id=? AND expires_at>unixepoch()",
+        "UPDATE arming_challenges SET used_at=unixepoch() WHERE id=? AND used_at IS NULL AND expires_at>unixepoch()",
     )
     .bind(input.challenge_id)
     .execute(&mut *tx)
@@ -117,10 +147,17 @@ pub(super) async fn authorize_key_change(
     if used.rows_affected() != 1 {
         return Err(AuthError::ArmingKeyProofRequired);
     }
-    sqlx::query("UPDATE hardware_keys SET sign_count=? WHERE id=?")
-        .bind(count)
-        .bind(row.try_get::<i64, _>("id")?)
-        .execute(tx)
-        .await?;
-    Ok(())
+    let key_id: i64 = row.try_get("id")?;
+    let updated = sqlx::query(
+        "UPDATE hardware_keys SET sign_count=? WHERE id=? AND revoked_at IS NULL AND sign_count=?",
+    )
+    .bind(count)
+    .bind(key_id)
+    .bind(row.try_get::<i64, _>("sign_count")?)
+    .execute(tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(AuthError::ArmingKeyProofRequired);
+    }
+    Ok(key_id)
 }

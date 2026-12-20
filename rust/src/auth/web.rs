@@ -102,6 +102,19 @@ async fn require_admin(
     Ok(next.run(req).await)
 }
 
+/// Recheck the HTTPS session inside the credential disclosure transaction.
+pub(crate) async fn active_https_admin(
+    conn: &mut sqlx::SqliteConnection,
+    headers: &HeaderMap,
+    admin: &Admin,
+) -> Result<i64, AuthError> {
+    let user = authenticate(conn, session(headers, true), true).await?;
+    if user.username != admin.username() {
+        return Err(AuthError::Forbidden);
+    }
+    Ok(user.id)
+}
+
 async fn require_session(
     State(web): State<Web>,
     mut req: Request,

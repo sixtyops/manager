@@ -1,5 +1,7 @@
 mod key_proof;
 mod registration;
+mod reveal;
+pub(crate) use reveal::reveal_router;
 
 use registration::{register, register_challenge};
 
@@ -42,7 +44,7 @@ struct Stage {
     plan_digest: String,
     window_key: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Verify {
     challenge_id: i64,
     credential_id: String,
