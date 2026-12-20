@@ -171,10 +171,6 @@
     "literals": 11,
     "paths": 1
   },
-  "rust/src/standards/drift/eval.rs": {
-    "literals": 9,
-    "paths": 0
-  },
   "rust/src/standards/presets/mod.rs": {
     "literals": 3,
     "paths": 0

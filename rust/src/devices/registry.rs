@@ -7,6 +7,14 @@
 //! See `.claude/skills/vendor-driver/SKILL.md` before adding a model.
 
 use crate::read_contract::Role;
+use serde_json::Value;
+
+#[path = "cambium/standards.rs"]
+mod cambium_standards;
+#[path = "tachyon/standards.rs"]
+mod tachyon_standards;
+#[path = "ubiquiti/standards.rs"]
+mod ubiquiti_standards;
 
 /// One supported vendor model and the capabilities proven for it.
 ///
@@ -97,6 +105,36 @@ impl Vendor {
     pub fn as_str(&self) -> &'static str {
         VENDORS[*self as usize].id
     }
+}
+
+/// Extract a standard field from a stored config. Unproven shapes stay unknown.
+pub(crate) fn extract_standard(vendor: &str, field: &str, config: &Value) -> Option<Value> {
+    let root = config.get("native").unwrap_or(config);
+    match Vendor::parse(vendor)? {
+        Vendor::Tachyon => tachyon_standards::extract(field, root),
+        Vendor::Cambium => cambium_standards::extract(field, root),
+        Vendor::Ubiquiti => ubiquiti_standards::extract(field, root),
+        Vendor::Mikrotik => None,
+    }
+}
+
+/// A nonempty list of IP address strings, or nothing when any entry is not an IP.
+fn ip_list<'a>(servers: impl Iterator<Item = &'a Value>) -> Option<Value> {
+    let servers = servers
+        .map(|server| {
+            server
+                .as_str()
+                .filter(|server| server.trim().parse::<std::net::IpAddr>().is_ok())
+                .map(|server| Value::String(server.trim().to_owned()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!servers.is_empty()).then_some(Value::Array(servers))
+}
+
+fn nonempty(value: Option<&Value>) -> Option<Value> {
+    value
+        .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        .cloned()
 }
 
 impl std::fmt::Display for Vendor {
