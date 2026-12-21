@@ -719,7 +719,7 @@
   @media (min-width: 761px) {
     .radio {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 134px var(--ip-width, 134px) 160px 44px 66px 44px 44px;
+      grid-template-columns: minmax(0, 1fr) 134px var(--ip-width, 134px) 160px 72px 66px 44px 44px;
       align-items: center;
       gap: 0 8px;
       padding: 0 6px 0 var(--indent);
@@ -933,10 +933,19 @@
   .signals {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    min-width: 0;
     gap: 4px;
   }
+  .signals .badge {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .row-retry {
+    position: relative;
+    z-index: 1;
+    flex: none;
     width: 28px;
     height: 28px;
     border-radius: 6px;
