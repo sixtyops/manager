@@ -29,7 +29,7 @@ Check [the registry](../rust/src/devices/registry.rs) in the build under test fo
 
 | Vendor | Family | Models in this revision | Roles | Transport | Stage 1 (Poll / Backup / SNMP) | Stage 2 (Config Write) | Stage 3 (Firmware) | Spec Sheet |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `tachyon` | `tachyon` | `TNA-301`, `TNA-303X`, `TNA-303L-65` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`) | Proven (`TNA-301`, `TNA-303X`) | [tachyon.md](vendors/tachyon.md) |
+| `tachyon` | `tachyon` | `TNA-301`, `TNA-303X`, `TNA-303L-65` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`) | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`) | [tachyon.md](vendors/tachyon.md) |
 | `cambium` | `epmp-ac`, `epmp-ax` | `ePMP AC`, `ePMP AX` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [cambium.md](vendors/cambium.md) |
 | `ubiquiti` | `wave` | `Wave-Nano`, `Wave-AP`, `Wave-AP-Micro` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [ubiquiti.md](vendors/ubiquiti.md) |
 | `mikrotik` | `routeros` | `CHR`, `E60iUGS` (hEX S) | Router | Pinned SSH, legacy REST for CHR only | Poll only (`supports_backup: false`, `supports_snmp_location: false`) | Held (`false`) | Held (`false`) | [mikrotik.md](vendors/mikrotik.md) |
