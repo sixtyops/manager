@@ -226,7 +226,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
-        supports_firmware: false,
+        supports_firmware: true,
         supports_password_rotation: false,
     },
     // Preliminary: read-only until lab proof on this exact model.
@@ -589,6 +589,7 @@ mod tests {
             [
                 ("cambium", "ePMP AC"),
                 ("tachyon", "TNA-301"),
+                ("tachyon", "TNA-303L-65"),
                 ("tachyon", "TNA-303X"),
                 ("ubiquiti", "Wave-AP-Micro"),
             ]
