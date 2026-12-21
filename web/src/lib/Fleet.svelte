@@ -306,16 +306,17 @@
       {#if admin}<Recovery compact />{/if}
       <Inventory bind:this={editor} sites={data.sites} {refresh} {admin} {viewer}>
         {#snippet details(d)}
+          {@const current = allRows.find((row) => row.d.id === d.id)?.d}
           <small>Last seen {time(d.last_seen_at ?? d.last_seen)}</small>
           {#if d.last_error}<span class="gold">{d.last_error.replaceAll('_', ' ')}</span>{/if}
-          {#if canRetryPoll(d, admin)}
-            <small>Polling paused · next auto retry {time(d.next_poll_at)}</small>
+          {#if current && canRetryPoll(current, admin)}
+            <small>Polling paused · next auto retry {time(current.next_poll_at)}</small>
             <button
               type="button"
               class="iris"
               disabled={!!retrying[d.id]}
               aria-busy={!!retrying[d.id]}
-              onclick={() => retry(d, refresh)}
+              onclick={() => retry(current, refresh)}
             >
               {retrying[d.id] ? 'Retrying…' : 'Retry poll now'}
             </button>
