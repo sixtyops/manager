@@ -8,7 +8,7 @@ For detailed recovery signals, bridge tables, and dual-address behavior, see [do
 - **Family:** `tachyon`
 - **Supported roles:** AP, CPE (Switch `TNS-100` in progress under `#1506` / `#1507`)
 - **Transport:** Pinned TLS (443)
-- **Shipped stages:** Stage 1 (shipped), Stage 2 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`), Stage 3 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`)
+- **Shipped stages:** Stage 1 (shipped), Stage 2 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`), Stage 3 (lab-proven and shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`)
 
 ## Discovery and Authentication
 
@@ -63,18 +63,28 @@ serial, model, vendor and running version must match `verified_serial`,
 
 ## Firmware Rollout (Stage 3)
 
+Stage 3 support remains preliminary for `TNA-303L-65-LIB`, `TNA-305A`,
+`TNA-305X`, and `TNS-100`. Manager does not enable firmware rollout for these models.
+
 - **Image naming / family pattern:** `tna-30x-` for `TNA-301`, `TNA-302`, `TNA-303X`; `tna-303l-` for `TNA-303L`, `TNA-303L-65`.
 - **Bank and timeout:** Manager updates one bank by default. Staging times out after 300 seconds.
 
 ### TNA-303L-65 bench proof
 
-On 2026-12-21, the lab rollout passed on commit
-`5d3e8c64d18682e1434712dfaa26e326a346cbe7`. A hardware-key armed
-rollout upgraded a TNA-303L-65 CPE from `1.15.1.8541` to `1.15.2.8648`.
-Rollout 31, grant 28 and attempt 22 recorded success. Two consecutive
-verified read-backs confirmed the same serial, online status and target
-firmware. Bank 2 ran the target version and bank 1 retained the starting
-version. See the [bench result](https://github.com/sixtyops/manager/pull/1682#issuecomment-7918235458).
+On 2026-12-21, a hardware-key-armed rollout upgraded the `TNA-303L-65` CPE
+at `100.66.52.241` from `1.15.1.8541` to `1.15.2.8648`. The test ran on
+sixtyops manager dev (`sixtyops-dev`) at commit
+`5d3e8c64d18682e1434712dfaa26e326a346cbe7`.
+See the [bench result](https://github.com/sixtyops/manager/pull/1682#issuecomment-7918235458).
+
+| Evidence | Result |
+| --- | --- |
+| Verified serial | `TNA303L462500245` |
+| Image | `tna-303l-1.15.2-r8648-20261202-sysupgrade.bin` |
+| SHA-256 | `bda2d0a24dbb9a3d1a74e1860f0411235080e6d78f9048b5ed533b08211bd890` |
+| Rollout 31, grant 28, attempt 22 | `staging` → `activating` → `reconnecting` → `succeeded` with outcome `verified` |
+| Live `/cgi.lua/bootbank` | Active bank 2 ran `1.15.2 rev 8648`. Backup bank 1 retained `1.15.1 rev 8541`. |
+| Two consecutive Manager read-backs | Both verified `1.15.2.8648` with `measured_status=online` and `last_error=None` at `observed_at` values `1797868862` and `1797868950`. |
 
 ### Update and reboot sequence
 
