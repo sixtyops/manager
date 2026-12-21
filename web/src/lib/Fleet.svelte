@@ -903,7 +903,7 @@
     .radio:not(:has(> .action)) .signals {
       grid-column: 5/7;
     }
-    .radio:has(> .action) .signals:has(> *) {
+    .radio:has(> .action) .signals:has(> label > *) {
       grid-area: 2/2/3/7;
     }
     .radio > .icon-button {
@@ -982,7 +982,7 @@
       grid-template-columns: minmax(0, 1fr) 126px var(--ip-width, 134px) 146px 0 56px 44px 44px;
       column-gap: 4px;
     }
-    .radio:not(:has(> .action)) .signals:has(> *) {
+    .radio:not(:has(> .action)) .signals:has(> label > *) {
       grid-area: 2/2/3/7;
     }
     .model {
@@ -1107,7 +1107,7 @@
       max-width: 60%;
       flex-wrap: nowrap;
     }
-    .signals:not(:has(> *)) {
+    .signals:not(:has(> label > *, > .row-retry, > [role="alert"])) {
       display: none;
     }
     .plain-ip,
