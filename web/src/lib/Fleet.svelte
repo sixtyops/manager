@@ -9,7 +9,7 @@
   import ConfigJob from './ConfigJob.svelte';
   import { api, time, radioUrl, go, VENDOR_LABEL } from './api';
   import Snooze from './Snooze.svelte';
-  import { fleetRows, filterRows, snoozeLabel } from './fleet';
+  import { fleetRows, filterRows, snoozeLabel, canRetryPoll, retryPollTip, retryPoll } from './fleet';
   import { fleetExportUrl } from './snapshots';
   let { route, admin, viewer, stopped } = $props();
   let editor = $state(),
@@ -21,6 +21,19 @@
     filter = $state('All'),
     vendor = $state(null),
     role = $state(null);
+  let retrying = $state({}),
+    retryErrors = $state({});
+  async function retry(d, refresh) {
+    retrying[d.id] = true;
+    delete retryErrors[d.id];
+    try {
+      await retryPoll(api, d, refresh);
+    } catch (e) {
+      retryErrors[d.id] = e.message;
+    } finally {
+      delete retrying[d.id];
+    }
+  }
   let term = $derived(query.trim().toLowerCase());
   const offlineCpes = $derived(route === 'offline-cpes');
   const active = $derived(
@@ -151,8 +164,8 @@
             <VendorMark vendor={d.vendor} /><span class="model-text">{d.model || '—'}</span>
           </span>
         </label>
-        <label for={details}>
-          <span class="signals">
+        <span class="signals">
+          <label for={details}>
             {#if parent && !linked && !offlineCpes}<small title={role}>
                 AP {parent.ip}
               </small>{:else if d.role === 'cpe' && !parent}<small title={role}>Unlinked</small>{/if}
@@ -172,8 +185,27 @@
               >
                 Site mismatch
               </span>{/if}
-          </span>
-        </label>
+          </label>
+          {#if canRetryPoll(d, admin)}
+            {@const busy = !!retrying[d.id]}
+            <button
+              type="button"
+              class="iris icon-button row-retry"
+              class:busy
+              aria-label={'Retry poll for ' + d.ip}
+              title={retryPollTip(d, busy)}
+              disabled={busy}
+              aria-busy={busy}
+              onclick={(e) => {
+                e.stopPropagation();
+                retry(d, refresh);
+              }}
+            >
+              <Icon name="refresh" />
+            </button>
+          {/if}
+          {#if retryErrors[d.id]}<span role="alert" class="gold">{retryErrors[d.id]}</span>{/if}
+        </span>
       </div>
       {#snippet version()}
         <span class="version" title={firmware}>
@@ -276,6 +308,19 @@
         {#snippet details(d)}
           <small>Last seen {time(d.last_seen_at ?? d.last_seen)}</small>
           {#if d.last_error}<span class="gold">{d.last_error.replaceAll('_', ' ')}</span>{/if}
+          {#if canRetryPoll(d, admin)}
+            <small>Polling paused · next auto retry {time(d.next_poll_at)}</small>
+            <button
+              type="button"
+              class="iris"
+              disabled={!!retrying[d.id]}
+              aria-busy={!!retrying[d.id]}
+              onclick={() => retry(d, refresh)}
+            >
+              {retrying[d.id] ? 'Retrying…' : 'Retry poll now'}
+            </button>
+            {#if retryErrors[d.id]}<span role="alert" class="gold">{retryErrors[d.id]}</span>{/if}
+          {/if}
           {#if d.snmp_location_mismatch}<span class="gold">
               Radio reports {d.observed_snmp_location}. Check the site assignment.
             </span>{/if}
@@ -341,73 +386,79 @@
                 </span>{/if}
             </button>
             {#if filtersOpen}
-            <div
-              id="fleet-filters"
-              class="popover surface"
-              role="dialog"
-              aria-label="Filters"
-              use:dismiss={() => (filtersOpen = false)}
-            >
-              {#if route === 'fleet'}
-                <fieldset>
-                  <legend class="sub">Status</legend>
-                  <div class="chips wrap">
-                    {#each filters as [name, icon, label, hint]}
-                      <button
-                        aria-label={name}
-                        title={hint}
-                        aria-pressed={filter === name}
-                        disabled={['No target', 'Out of date'].includes(name) &&
-                          (!admin || data.targetError)}
-                        onclick={() => (filter = filter === name ? 'All' : name)}
-                      >
-                        {#if icon}<Icon name={icon} />{/if}{label}
-                      </button>
-                    {/each}
-                  </div>
-                </fieldset>
-              {/if}
-              {#if vendors.length >= 2}
-                <fieldset>
-                  <legend class="sub">Vendor</legend>
-                  <div class="chips wrap">
-                    {#each vendors as v}
-                      <button aria-pressed={vendor === v} onclick={() => (vendor = vendor === v ? null : v)}>
-                        <VendorMark vendor={v} />{vendorLabel(v)}
-                      </button>
-                    {/each}
-                  </div>
-                </fieldset>
-              {/if}
-              {#if presentRoles.length >= 2}
-                <fieldset>
-                  <legend class="sub">Role</legend>
-                  <div class="chips wrap">
-                    {#each presentRoles as [value, label]}
-                      <button aria-pressed={role === value} onclick={() => (role = role === value ? null : value)}>
-                        {label}
-                      </button>
-                    {/each}
-                  </div>
-                </fieldset>
-              {/if}
-              {#if data.sites.length}
-                <fieldset>
-                  <label>
-                    <span class="sub">Site</span>
-                    <select aria-label="Site" bind:value={selected}>
-                      <option value={null}>All sites</option>
-                      {#each data.groups as g (g.site.id)}
-                        <option value={g.site.id}>{g.site.name} · {g.rows.length}</option>
+              <div
+                id="fleet-filters"
+                class="popover surface"
+                role="dialog"
+                aria-label="Filters"
+                use:dismiss={() => (filtersOpen = false)}
+              >
+                {#if route === 'fleet'}
+                  <fieldset>
+                    <legend class="sub">Status</legend>
+                    <div class="chips wrap">
+                      {#each filters as [name, icon, label, hint]}
+                        <button
+                          aria-label={name}
+                          title={hint}
+                          aria-pressed={filter === name}
+                          disabled={['No target', 'Out of date'].includes(name) &&
+                            (!admin || data.targetError)}
+                          onclick={() => (filter = filter === name ? 'All' : name)}
+                        >
+                          {#if icon}<Icon name={icon} />{/if}{label}
+                        </button>
                       {/each}
-                    </select>
-                  </label>
-                </fieldset>
-              {/if}
-              <div class="between">
-                <button class="iris" disabled={!filterCount} onclick={clear}>Clear filters</button>
+                    </div>
+                  </fieldset>
+                {/if}
+                {#if vendors.length >= 2}
+                  <fieldset>
+                    <legend class="sub">Vendor</legend>
+                    <div class="chips wrap">
+                      {#each vendors as v}
+                        <button
+                          aria-pressed={vendor === v}
+                          onclick={() => (vendor = vendor === v ? null : v)}
+                        >
+                          <VendorMark vendor={v} />{vendorLabel(v)}
+                        </button>
+                      {/each}
+                    </div>
+                  </fieldset>
+                {/if}
+                {#if presentRoles.length >= 2}
+                  <fieldset>
+                    <legend class="sub">Role</legend>
+                    <div class="chips wrap">
+                      {#each presentRoles as [value, label]}
+                        <button
+                          aria-pressed={role === value}
+                          onclick={() => (role = role === value ? null : value)}
+                        >
+                          {label}
+                        </button>
+                      {/each}
+                    </div>
+                  </fieldset>
+                {/if}
+                {#if data.sites.length}
+                  <fieldset>
+                    <label>
+                      <span class="sub">Site</span>
+                      <select aria-label="Site" bind:value={selected}>
+                        <option value={null}>All sites</option>
+                        {#each data.groups as g (g.site.id)}
+                          <option value={g.site.id}>{g.site.name} · {g.rows.length}</option>
+                        {/each}
+                      </select>
+                    </label>
+                  </fieldset>
+                {/if}
+                <div class="between">
+                  <button class="iris" disabled={!filterCount} onclick={clear}>Clear filters</button>
+                </div>
               </div>
-            </div>
             {/if}
           </div>
         {/if}
@@ -884,6 +935,37 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 4px;
+  }
+  .row-retry {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    color: var(--iris);
+  }
+  .row-retry :global(svg) {
+    width: 16px;
+    height: 16px;
+  }
+  .row-retry:disabled {
+    opacity: 0.5;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .row-retry.busy :global(svg) {
+      animation: retry-spin 1s linear infinite;
+    }
+    .row-retry:disabled {
+      opacity: 1;
+    }
+  }
+  @keyframes retry-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @media (max-width: 760px) {
+    .row-retry {
+      display: none;
+    }
   }
   .badge {
     font-size: 12px;
