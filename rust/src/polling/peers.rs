@@ -168,7 +168,11 @@ where
         };
         let candidates = inventory.cpe_candidates_by_radio_mac(&mac).await?;
         if candidates.is_empty() {
-            // Unverified placeholders also reach this path. The blocker prevents a second probe.
+            // Unknown-vendor placeholders are excluded from relocation candidates.
+            // Refresh their hints even when the new-peer probe budget is exhausted.
+            inventory
+                .record_peer_hint(&ap.fence(), &mac, address, peer)
+                .await?;
             if cap_used >= MAX_NEW_CPES_PER_POLL {
                 counts.skipped_cap += 1;
                 #[cfg(feature = "bench")]
@@ -201,6 +205,11 @@ where
             continue;
         };
         counts.already_known += 1;
+        if candidate.verified_serial.is_none() {
+            inventory
+                .record_peer_hint(&ap.fence(), &mac, address, peer)
+                .await?;
+        }
         #[cfg(feature = "bench")]
         let serial = candidate.verified_serial.as_deref().unwrap_or_default();
         let outcome = relocate_existing_peer(
