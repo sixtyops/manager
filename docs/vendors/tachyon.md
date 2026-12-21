@@ -8,7 +8,7 @@ For detailed recovery signals, bridge tables, and dual-address behavior, see [do
 - **Family:** `tachyon`
 - **Supported roles:** AP, CPE (Switch `TNS-100` in progress under `#1506` / `#1507`)
 - **Transport:** Pinned TLS (443)
-- **Shipped stages:** Stage 1 (shipped), Stage 2 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`), Stage 3 (shipped for `TNA-301`, `TNA-303X`)
+- **Shipped stages:** Stage 1 (shipped), Stage 2 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`), Stage 3 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`)
 
 ## Discovery and Authentication
 
@@ -65,6 +65,16 @@ serial, model, vendor and running version must match `verified_serial`,
 
 - **Image naming / family pattern:** `tna-30x-` for `TNA-301`, `TNA-302`, `TNA-303X`; `tna-303l-` for `TNA-303L`, `TNA-303L-65`.
 - **Bank and timeout:** Manager updates one bank by default. Staging times out after 300 seconds.
+
+### TNA-303L-65 bench proof
+
+On 2026-12-21, the lab rollout passed on commit
+`5d3e8c64d18682e1434712dfaa26e326a346cbe7`. A hardware-key armed
+rollout upgraded a TNA-303L-65 CPE from `1.15.1.8541` to `1.15.2.8648`.
+Rollout 31, grant 28 and attempt 22 recorded success. Two consecutive
+verified read-backs confirmed the same serial, online status and target
+firmware. Bank 2 ran the target version and bank 1 retained the starting
+version. See the [bench result](https://github.com/sixtyops/manager/pull/1682#issuecomment-7918235458).
 
 ### Update and reboot sequence
 
