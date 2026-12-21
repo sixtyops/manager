@@ -31,6 +31,39 @@ pub(crate) struct AutoOnboardCpe<'a> {
 }
 
 impl Inventory {
+    /// Refresh display metadata only for the same AP, radio MAC and address.
+    pub(crate) async fn record_peer_hint(
+        &self,
+        ap: &super::observation::PollFence<'_>,
+        mac: &str,
+        address: std::net::IpAddr,
+        peer: &crate::read_contract::AssociatedPeer,
+    ) -> sqlx::Result<()> {
+        let changed = sqlx::query(
+            "INSERT INTO ap_peer_hints (device_id, ap_id, mac, ip, model, firmware, system_name)
+             SELECT d.id, a.id, m.mac, d.ip, ?1, ?2, ?3
+             FROM device_radio_macs m JOIN devices d ON d.id = m.device_id
+             JOIN devices a ON a.id = d.parent_device_id
+             WHERE m.mac = ?4 AND d.ip = ?5 AND d.role = 'cpe'
+               AND d.verified_serial IS NULL AND d.vendor = 'unknown' AND d.model = 'unknown'
+               AND a.id = ?6 AND a.role = 'ap' AND a.poll_revision = ?7
+               AND a.site_id = ?8 AND a.ip = ?9 AND a.secret_version = ?10
+             ON CONFLICT(device_id) DO UPDATE SET
+               ap_id = excluded.ap_id, mac = excluded.mac, ip = excluded.ip,
+               model = excluded.model, firmware = excluded.firmware, system_name = excluded.system_name
+             WHERE (ap_id, mac, ip, model, firmware, system_name) IS NOT
+                   (excluded.ap_id, excluded.mac, excluded.ip, excluded.model, excluded.firmware, excluded.system_name)"
+        )
+        .bind(&peer.model).bind(&peer.firmware).bind(&peer.system_name)
+        .bind(mac).bind(address.to_string())
+        .bind(ap.device_id).bind(ap.revision).bind(ap.site_id).bind(ap.ip).bind(ap.secret_version)
+        .execute(&self.store.database).await?;
+        if changed.rows_affected() > 0 {
+            self.publish_poll_observation();
+        }
+        Ok(())
+    }
+
     /// True when the MAC or the IP already belongs to a saved device.
     pub(crate) async fn cpe_onboarding_blocker(
         &self,

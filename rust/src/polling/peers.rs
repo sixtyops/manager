@@ -164,8 +164,7 @@ where
         };
         let candidates = inventory.cpe_candidates_by_radio_mac(&mac).await?;
         if candidates.is_empty() {
-            // No saved CPE matches this MAC. Trust-on-first-contact: pin
-            // the CPE certificate, try the AP credentials, then persist.
+            // Unverified placeholders also reach this path. The blocker prevents a second probe.
             if cap_used >= MAX_NEW_CPES_PER_POLL {
                 counts.skipped_cap += 1;
                 #[cfg(feature = "bench")]
@@ -176,8 +175,14 @@ where
                 onboard_new_peer(inventory, ap, &mac, address, deadline, &mut probe_new).await?;
             // Every probe consumes cap budget, not only creations, so a
             // poll full of unreachable peers cannot probe all of them.
-            if outcome.probed() {
-                cap_used += 1;
+            cap_used += usize::from(outcome.probed());
+            if matches!(
+                outcome,
+                NewPeerOutcome::CreatedAuthFailed | NewPeerOutcome::Blocked
+            ) {
+                inventory
+                    .record_peer_hint(&ap.fence(), &mac, address, peer)
+                    .await?;
             }
             outcome.record(&mut counts);
             continue;
@@ -558,23 +563,6 @@ pub(super) fn mac_relation(actual: &str, expected: &str) -> String {
         }
     }
     "different".to_owned()
-}
-
-#[cfg(all(test, feature = "bench"))]
-#[test]
-fn bench_mac_relation_redacts_values_and_classifies_normalized_addresses() {
-    assert_eq!(
-        mac_relation("AA:BB:CC:DD:EE:10", "aa-bb-cc-dd-ee-10"),
-        "equal_after_normalize"
-    );
-    assert_eq!(
-        mac_relation("aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:17"),
-        "last_octet_offset=7"
-    );
-    assert_eq!(
-        mac_relation("aa:bb:cc:dd:ee:10", "00:11:22:33:44:55"),
-        "different"
-    );
 }
 
 pub(super) fn normalize_mac(raw: &str) -> Option<String> {

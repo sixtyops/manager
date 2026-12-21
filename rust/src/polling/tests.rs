@@ -242,6 +242,8 @@ fn move_peer(mac: &str, ipv4: Option<&str>) -> AssociatedPeer {
         mac: mac.into(),
         ipv4: ipv4.map(str::to_owned),
         model: Some("TNA-303X".into()),
+        firmware: None,
+        system_name: None,
     }
 }
 
@@ -1048,6 +1050,11 @@ async fn auth_failed_new_cpe_is_created_linked_once() {
     // the real vendor/model instead of failing verification forever.
     assert_eq!(row.3, "unknown");
     assert_eq!(row.4, "unknown");
+    let hint: String = sqlx::query_scalar("SELECT model FROM ap_peer_hints")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(hint, "TNA-303X");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE role = 'cpe'")
         .fetch_one(database.pool())
         .await
@@ -1968,4 +1975,21 @@ async fn sync_cambium_site(database: &Database, ap_id: i64) -> i64 {
     }
     tx.commit().await.unwrap();
     id
+}
+
+#[cfg(feature = "bench")]
+#[test]
+fn bench_mac_relation_redacts_values_and_classifies_normalized_addresses() {
+    assert_eq!(
+        mac_relation("AA:BB:CC:DD:EE:10", "aa-bb-cc-dd-ee-10"),
+        "equal_after_normalize"
+    );
+    assert_eq!(
+        mac_relation("aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:17"),
+        "last_octet_offset=7"
+    );
+    assert_eq!(
+        mac_relation("aa:bb:cc:dd:ee:10", "00:11:22:33:44:55"),
+        "different"
+    );
 }

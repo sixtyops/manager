@@ -134,6 +134,8 @@ const AUTO_DISCOVERED: &str = "unknown";
 
 #[derive(Serialize, sqlx::FromRow)]
 struct Device {
+    #[sqlx(skip)]
+    peer_hint: Option<topology::PeerHint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     snooze_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

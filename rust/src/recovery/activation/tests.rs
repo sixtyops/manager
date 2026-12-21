@@ -585,7 +585,8 @@ async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() 
         .await
         .unwrap();
         sqlx::raw_sql(
-            "DROP VIEW firmware_success_times;
+            "DROP TABLE ap_peer_hints;
+             DROP VIEW firmware_success_times;
              DROP TABLE restored_firmware_successes;",
         )
         .execute(&mut backup)

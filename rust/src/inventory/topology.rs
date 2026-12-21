@@ -32,6 +32,7 @@ impl Inventory {
                     CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
                     (d.pinned_fingerprint IS NOT NULL) AS pinned, d.pin_transport,
                     d.hostname, d.observed_snmp_location,
+                    h.model AS hint_model, h.firmware AS hint_firmware, h.system_name AS hint_system_name,
                     CASE WHEN d.firmware_snooze_until > ?1 THEN d.firmware_snooze_until END AS snooze_until,
                     CASE WHEN d.firmware_snooze_until > ?1 THEN d.firmware_snooze_reason END AS snooze_reason,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
@@ -41,6 +42,9 @@ impl Inventory {
                          THEN 1 ELSE 0 END AS snmp_location_mismatch,
                     CASE WHEN s.expires_at > ?1 THEN d.measured_status ELSE 'unknown' END AS status
              FROM inventory_device_state s JOIN devices d ON d.id = s.id
+             LEFT JOIN ap_peer_hints h ON h.device_id = d.id AND h.ap_id = d.parent_device_id
+                 AND h.ip = d.ip AND d.role = 'cpe' AND d.verified_serial IS NULL
+                 AND d.vendor = 'unknown' AND d.model = 'unknown'
              JOIN sites st ON st.id = d.site_id ORDER BY s.id",
         )
         .bind(now.as_second())
@@ -56,7 +60,19 @@ impl Inventory {
             .min();
         let devices = rows
             .into_iter()
-            .map(|row| (row.device.id, row.device))
+            .map(|mut row| {
+                if row.hint_model.is_some()
+                    || row.hint_firmware.is_some()
+                    || row.hint_system_name.is_some()
+                {
+                    row.device.peer_hint = Some(PeerHint {
+                        model: row.hint_model,
+                        firmware: row.hint_firmware,
+                        system_name: row.hint_system_name,
+                    });
+                }
+                (row.device.id, row.device)
+            })
             .collect();
         Ok(Topology {
             sites,
@@ -71,7 +87,20 @@ impl Inventory {
 struct TopologyDevice {
     #[sqlx(flatten)]
     device: Device,
+    hint_model: Option<String>,
+    hint_firmware: Option<String>,
+    hint_system_name: Option<String>,
     expires_at: Option<i64>,
+}
+
+#[derive(serde::Serialize, PartialEq)]
+pub(super) struct PeerHint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firmware: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_name: Option<String>,
 }
 
 impl Topology {

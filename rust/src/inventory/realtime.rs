@@ -233,6 +233,7 @@ fn device_events(
                 old.ip != new.ip
                     || old.vendor != new.vendor
                     || old.model != new.model
+                    || old.peer_hint != new.peer_hint
                     || old.role != new.role
                     || old.snooze_until != new.snooze_until
                     || old.snooze_reason != new.snooze_reason
