@@ -70,14 +70,15 @@ def test_vendor_table_matches_registry():
     for block in re.findall(r'ModelSpec \{([^{}]*)\},', registry):
         model = re.search(r'model: ("[^"]+"|\w+)', block).group(1).strip('"')
         flags[model] = dict(re.findall(r'supports_(\w+): (true|false)', block))
-    assert flags['TNA-303L-65']['firmware'] == flags['TNS_100']['firmware'] == 'false'
+    assert flags['TNA-303L-65']['firmware'] == 'true'
+    assert flags['TNS_100']['firmware'] == 'false'
     assert flags['TNA-301']['firmware'] == flags['TNA-303X']['firmware'] == 'true'
     for model in ('ePMP AC', 'ePMP AX', 'Wave-Nano', 'Wave-AP', 'Wave-AP-Micro'):
         assert flags[model]['config_write'] == 'false'
 
     def last_cell(name):
         return re.search(rf'<th scope="row">{name}</th>.*?<td[^>]*>([^<]*)</td></tr>', html).group(1)
-    assert last_cell('Tachyon TNA-303L-65') == 'No'
+    assert last_cell('Tachyon TNA-303L-65') == 'Yes (lab-verified)'
     assert last_cell('Ubiquiti Wave-AP') == 'No'
     for row, model in (
         ('Tachyon TNA-301, TNA-303X', 'TNA-301'),
