@@ -949,13 +949,11 @@ mod tests {
     #[tokio::test]
     async fn unproven_tachyon_models_are_not_members_and_do_not_stop_the_queue() {
         let pool = pool().await;
-        let unproven = [
-            "TNA-303L-65",
-            "TNA-303L-65-LIB",
-            "TNA-305A",
-            "TNA-305X",
-            "TNS-100",
-        ];
+        let mut promoted = target(2, 1, Kind::Cpe, "192.0.2.2");
+        promoted.model = "TNA-303L-65".into();
+        assert!(family_proven(&promoted, false));
+
+        let unproven = ["TNA-303L-65-LIB", "TNA-305A", "TNA-305X", "TNS-100"];
         let mut targets = vec![target(1, 1, Kind::Cpe, "192.0.2.10")];
         let mut proof = evidence();
         for (id, model) in (10..).zip(unproven) {
@@ -995,7 +993,7 @@ mod tests {
 
         let only_unproven = {
             let mut gated = target(20, 1, Kind::Cpe, "192.0.2.20");
-            gated.model = "TNA-303L-65".into();
+            gated.model = "TNA-303L-65-LIB".into();
             vec![gated]
         };
         assert!(matches!(
