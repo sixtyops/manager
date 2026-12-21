@@ -126,6 +126,10 @@ where
         .map(|_| ())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep peer reconcile and hint persistence in one reviewable flow"
+)]
 pub(super) async fn reconcile_ap_peers_counted<F, Fut, P, PFut>(
     inventory: &Inventory,
     ap: &PollDevice,

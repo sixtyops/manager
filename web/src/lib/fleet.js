@@ -76,6 +76,25 @@ export function deviceStatus(d) {
   return { icon: 'unknown', label: 'Status unknown', title: 'No recent connection status' };
 }
 
+export function hintTip(parent) {
+  return `Reported by ${parent?.ip ? 'AP ' + parent.ip : 'parent AP'}. Unverified until Manager polls this radio directly.`;
+}
+
+// Display-only labels for CPEs the AP reported but Manager has not verified.
+export function peerDisplay(d, parent) {
+  const hint = d.peer_hint ?? null;
+  const unverified = !!hint || d.model === 'unknown';
+  const model = d.model === 'unknown' ? '' : d.model;
+  return {
+    hinted: !!hint,
+    unverified,
+    tip: hint ? hintTip(parent) : undefined,
+    name: hint?.system_name,
+    model: hint ? (hint.model ?? '—') : model || '—',
+    firmware: hint ? (hint.firmware ?? '—') : d.firmware_version || '—',
+  };
+}
+
 export function fleetRows(site, families) {
   function row(d, parent) {
     const family = families?.find(
@@ -93,6 +112,9 @@ export function fleetRows(site, families) {
       d.hostname,
       d.vendor,
       d.model,
+      d.peer_hint?.model,
+      d.peer_hint?.firmware,
+      d.peer_hint?.system_name,
       d.role,
       d.firmware_version,
       target,
