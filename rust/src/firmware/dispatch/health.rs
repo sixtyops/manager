@@ -20,7 +20,7 @@ use std::{
 };
 
 use futures_util::future::join_all;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use crate::read_contract::{
     ExpectedIdentity, Fingerprint, PortSample, ReadError, ReadOutcome, Role,
@@ -271,6 +271,10 @@ where
                             let missing = missing_links(&baseline.ports_up, &second);
                             let idle = idle_ports(&baseline.ports_up, &first, &second);
                             if missing.is_empty() && idle.is_empty() {
+                                if Instant::now() >= deadline {
+                                    return Err(Failure::Traffic
+                                        .hold(serde_json::json!({"reason":"deadline"})));
+                                }
                                 break;
                             }
                             last = if missing.is_empty() {
@@ -290,8 +294,24 @@ where
     let mut pending: Vec<&Downstream> = baseline.downstream.iter().collect();
     loop {
         let mut failed = Vec::new();
-        for chunk in pending.chunks(DOWNSTREAM_READS) {
-            let results = join_all(chunk.iter().map(|device| recovered(device))).await;
+        let mut chunks = pending.chunks(DOWNSTREAM_READS);
+        while let Some(chunk) = chunks.next() {
+            let results = if Instant::now() < deadline {
+                timeout_at(
+                    deadline,
+                    join_all(chunk.iter().map(|device| recovered(device))),
+                )
+                .await
+                .ok()
+                .filter(|_| Instant::now() < deadline)
+            } else {
+                None
+            };
+            let Some(results) = results else {
+                failed.extend_from_slice(chunk);
+                failed.extend(chunks.flatten().copied());
+                break;
+            };
             failed.extend(
                 chunk
                     .iter()
@@ -300,15 +320,15 @@ where
             );
         }
         pending = failed;
-        if pending.is_empty() {
-            return Ok(());
-        }
         if Instant::now() >= deadline {
             let mut ids: Vec<i64> = pending.iter().map(|device| device.id).collect();
             ids.sort_unstable();
             return Err(Failure::Downstream.hold(serde_json::json!({"device_ids": ids})));
         }
-        sleep(timing.retry).await;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        sleep_until(deadline.min(Instant::now() + timing.retry)).await;
     }
 }
 
@@ -666,6 +686,32 @@ mod tests {
         .await;
         assert!(result.is_ok());
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn downstream_pass_stops_at_deadline_and_holds_unverified_devices() {
+        let ids: Vec<i64> = (1..=33).collect();
+        let calls = AtomicUsize::new(0);
+        let hold = verify(
+            &baseline(&ids),
+            FAST,
+            reads(vec![sample(SAMPLE1), sample(SAMPLE2)]),
+            |device: &Downstream| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let id = device.id;
+                async move {
+                    if id > 16 {
+                        sleep(FAST.window * 2).await;
+                    }
+                    true
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(hold.outcome, "switch_downstream_health_failed");
+        assert_eq!(hold.detail["device_ids"], serde_json::json!(ids[16..]));
+        assert_eq!(calls.load(Ordering::Relaxed), 32);
     }
 
     async fn database() -> sqlx::SqlitePool {
