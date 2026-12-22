@@ -548,7 +548,8 @@ async fn restore_exit_child() {
 /// Give a simulated pre-0049 backup the 0046 target table.
 async fn legacy_family_targets(backup: &mut SqliteConnection) {
     sqlx::raw_sql(
-        "DROP TRIGGER password_rotation_locks_device_update;
+        "ALTER TABLE devices DROP COLUMN poll_retry_after_ms;
+         DROP TRIGGER password_rotation_locks_device_update;
          DROP TRIGGER password_rotation_locks_device_delete;
          DROP TRIGGER password_rotation_locks_secret_versions;
          DROP TABLE password_rotations;
