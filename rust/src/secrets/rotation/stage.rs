@@ -9,7 +9,7 @@ use super::{
     local::LocalSeed, restore_epoch,
 };
 use crate::{
-    devices::registry::{self, PasswordProfile},
+    devices::registry::PasswordProfile,
     recovery::{SecretStore, StoreError},
     secrets::{
         decrypt_secret,
@@ -52,34 +52,52 @@ struct Allocation {
     new_version: i64,
 }
 
-impl SecretStore {
-    /// Stage NEW before any device write. Keep the device on verified OLD.
-    ///
-    /// First commit the next KDF version, then derive, then stage NEW and the
-    /// rotation row in one transaction. A failure after the first commit burns
-    /// the version and stages nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the model has no proven password profile, recovery is
-    /// unverified, the device is unverified or already rotating, the restore epoch
-    /// moved, or SQLite cannot commit.
-    pub async fn stage_password_rotation(
-        &self,
-        request: &RotationRequest<'_>,
-    ) -> Result<RotationFence, RotationError> {
-        self.stage_with_profile(request, registry::password_profile)
-            .await
-    }
+#[derive(Clone, Copy)]
+enum Selection {
+    StandaloneDefault,
+    Explicit,
+}
 
-    /// Stage with an explicit profile lookup. Production passes the registry.
-    pub(crate) async fn stage_with_profile(
+impl Selection {
+    async fn validate(self, conn: &mut SqliteConnection) -> Result<(), RotationError> {
+        if matches!(self, Self::StandaloneDefault) {
+            let used_transit: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM password_kdf_versions WHERE source = 'openbao_transit')
+                     OR EXISTS (SELECT 1 FROM password_rotations WHERE source = 'openbao_transit')",
+            )
+            .fetch_one(conn)
+            .await?;
+            if used_transit {
+                return Err(RotationError::TransitConfigurationMissing);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SecretStore {
+    pub(crate) async fn stage_explicit_local(
         &self,
         request: &RotationRequest<'_>,
         profile_for: ProfileFor,
     ) -> Result<RotationFence, RotationError> {
         self.stage_with_source(request, profile_for, &LocalSeed { store: self })
             .await
+    }
+
+    /// Use the standalone default only while there is no Transit history.
+    pub(crate) async fn stage_with_profile(
+        &self,
+        request: &RotationRequest<'_>,
+        profile_for: ProfileFor,
+    ) -> Result<RotationFence, RotationError> {
+        self.stage_selected(
+            request,
+            profile_for,
+            &LocalSeed { store: self },
+            Selection::StandaloneDefault,
+        )
+        .await
     }
 
     /// Derive through the selected source after committing its allocation.
@@ -89,11 +107,22 @@ impl SecretStore {
         profile_for: ProfileFor,
         source: &impl PasswordSource,
     ) -> Result<RotationFence, RotationError> {
+        self.stage_selected(request, profile_for, source, Selection::Explicit)
+            .await
+    }
+
+    async fn stage_selected(
+        &self,
+        request: &RotationRequest<'_>,
+        profile_for: ProfileFor,
+        source: &impl PasswordSource,
+        selection: Selection,
+    ) -> Result<RotationFence, RotationError> {
         if request.probe_budget < 0 {
             return Err(RotationError::BudgetExhausted);
         }
         let allocation = self
-            .allocate_password_version(request, profile_for, source.key())
+            .allocate_password_version(request, profile_for, source.key(), selection)
             .await?;
         let password = source
             .derive(
@@ -107,7 +136,8 @@ impl SecretStore {
         if !allocation.profile.accepts(password.expose()) {
             return Err(PasswordError::UnsupportedProfile.into());
         }
-        self.stage_allocated(request, &allocation, &password).await
+        self.stage_allocated(request, &allocation, &password, selection)
+            .await
     }
 
     async fn allocate_password_version(
@@ -115,9 +145,11 @@ impl SecretStore {
         request: &RotationRequest<'_>,
         profile_for: ProfileFor,
         key: SourceKey<'_>,
+        selection: Selection,
     ) -> Result<Allocation, RotationError> {
         let _write = self.writes.lock().await;
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
+        selection.validate(&mut tx).await?;
         let identity = admissible_identity(&mut tx, request).await?;
         let profile = profile_for(&identity.vendor, &identity.model)
             .ok_or(PasswordError::UnsupportedProfile)?;
@@ -160,9 +192,11 @@ impl SecretStore {
         request: &RotationRequest<'_>,
         allocation: &Allocation,
         password: &DevicePassword,
+        selection: Selection,
     ) -> Result<RotationFence, RotationError> {
         let _write = self.writes.lock().await;
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
+        selection.validate(&mut tx).await?;
         if admissible_identity(&mut tx, request).await? != allocation.identity {
             return Err(RotationError::Stale);
         }

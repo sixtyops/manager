@@ -1,0 +1,1 @@
+ALTER TABLE devices ADD COLUMN poll_retry_after_ms INTEGER NOT NULL DEFAULT 0;

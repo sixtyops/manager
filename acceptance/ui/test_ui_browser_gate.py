@@ -1293,10 +1293,13 @@ def test_fleet(manager, admin_client, console_page, scheme):
     assert int(links.nth(1).evaluate("a => getComputedStyle(a).fontWeight")) < int(
         hostname.evaluate("node => getComputedStyle(node).fontWeight")
     )
+    retry = _button(main, "Retry poll for " + child)
     if page.viewport_size["width"] > 760:
+        expect(retry).to_be_visible()
         left_edges = links.evaluate_all("links => links.map(a => a.getBoundingClientRect().left)")
         assert max(left_edges) - min(left_edges) <= 1
     else:
+        expect(retry).to_be_hidden()
         assert abs(name_box["x"] - marks.nth(1).bounding_box()["x"] - 28) <= 1
         right_edges = links.evaluate_all("links => links.map(a => a.getBoundingClientRect().right)")
         assert max(right_edges) - min(right_edges) <= 1
@@ -1339,7 +1342,15 @@ def test_fleet(manager, admin_client, console_page, scheme):
     _button(main, "Details for " + child).click()
     expect(page.get_by_role("dialog")).to_contain_text(child)
     expect(page.get_by_role("dialog")).to_contain_text("Firmware 1.9.0.11000 → 1.15.1.55177")
+    drawer_retry = _button(page.get_by_role("dialog"), "Retry poll now")
+    expect(drawer_retry).to_be_visible()
+    if page.viewport_size["width"] <= 760:
+        drawer_retry.click()
+        expect(page.get_by_role("dialog")).not_to_contain_text("Polling paused")
     page.keyboard.press("Escape")
+    if page.viewport_size["width"] > 760:
+        retry.click()
+        expect(retry).to_be_hidden()
     toggle = main.get_by_role("button", name=re.compile(r"^Filters"))
     expect(toggle).to_have_attribute("aria-expanded", "false")
     expect(_button(main, "Offline")).not_to_be_visible()

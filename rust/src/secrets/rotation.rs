@@ -38,6 +38,8 @@ const DISPATCHED: &str = "state IN ('dispatched', 'recovery_pending')";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RotationError {
+    #[error("Restore OpenBao Transit settings or select MANAGER_PASSWORD_SOURCE=local explicitly.")]
+    TransitConfigurationMissing,
     #[error(transparent)]
     Password(#[from] PasswordError),
     #[error("Verify the device identity and credential before rotation.")]

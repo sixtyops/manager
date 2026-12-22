@@ -1,3 +1,5 @@
+mod retry_poll;
+
 use std::{
     cell::Cell,
     future::{pending, ready},
@@ -79,7 +81,7 @@ impl SocketServer {
         deprecated,
         reason = "The test uses the workspace's ring TLS provider."
     )]
-    async fn subscribe(&self) -> BufReader<TcpStream> {
+    async fn login(&self) -> (reqwest::Client, String) {
         let address = self.address;
         let origin = format!("http://{address}");
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -120,6 +122,12 @@ impl SocketServer {
         let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap();
         let (cookie, _) = cookie.split_once(';').unwrap();
 
+        (client, cookie.to_owned())
+    }
+
+    async fn subscribe(&self) -> BufReader<TcpStream> {
+        let address = self.address;
+        let (_, cookie) = self.login().await;
         let mut socket = BufReader::new(TcpStream::connect(address).await.unwrap());
         socket
             .get_mut()

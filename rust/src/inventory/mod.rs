@@ -1,9 +1,11 @@
 pub(crate) mod cpe_onboarding;
+mod device_save;
 pub(crate) mod observation;
 pub(crate) mod poll_targets;
 pub(crate) mod probe;
 mod realtime;
 mod relocation;
+mod retry_poll;
 pub(crate) mod snmp_sync;
 mod snooze;
 mod status;
@@ -42,6 +44,14 @@ pub(crate) enum InventoryError {
     Missing,
     #[error("An inventory field conflicts with a saved record or reference.")]
     Conflict,
+    #[error("This action requires an administrator.")]
+    AdminRequired,
+    #[error("Approve the pending fingerprint before retrying the poll.")]
+    PendingFingerprint,
+    #[error("The device has no poll error.")]
+    NoPollError,
+    #[error("Wait 15 seconds between poll retries.")]
+    RetryCooldown,
     #[error("The inventory database is unavailable.")]
     Database(#[source] sqlx::Error),
     #[error(transparent)]
@@ -154,6 +164,7 @@ struct Device {
     last_seen: Option<i64>,
     #[sqlx(default)]
     last_error: Option<String>,
+    next_poll_at: i64,
     #[sqlx(default)]
     firmware_version: Option<String>,
     #[sqlx(default)]
@@ -181,6 +192,7 @@ struct Device {
 enum Change {
     SaveSite(Option<i64>, SiteFields),
     SaveDevice(Option<i64>, DeviceInput),
+    RetryPoll(i64),
     DeleteSite(i64),
     DeleteDevice(i64),
 }
@@ -228,7 +240,7 @@ impl Inventory {
         offset: i64,
     ) -> Result<Vec<Device>, InventoryError> {
         Ok(sqlx::query_as(
-            "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error,
+            "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error, d.next_poll_at,
                     CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
                     (d.pinned_fingerprint IS NOT NULL) AS pinned, d.pin_transport,
                     d.hostname, d.observed_snmp_location,
@@ -258,6 +270,9 @@ impl Inventory {
     }
 
     async fn change(&self, actor: &InventoryActor, change: Change) -> Result<i64, InventoryError> {
+        if matches!(change, Change::RetryPoll(_)) && !actor.is_admin() {
+            return Err(InventoryError::AdminRequired);
+        }
         if !actor.can_write() {
             return Err(InventoryError::Forbidden);
         }
@@ -271,58 +286,12 @@ impl Inventory {
                     "site.created"
                 },
             ),
-            Change::SaveDevice(id, mut input) => {
-                if !actor.is_admin()
-                    && (id.is_none()
-                        || input.username.is_some()
-                        || input.password.is_some()
-                        || input.approved_fingerprint.is_some())
-                {
-                    return Err(InventoryError::Forbidden);
-                }
-                let approved_pin = match &input.approved_fingerprint {
-                    Some(value) => {
-                        Some(probe::parse_fingerprint(value).ok_or(InventoryError::Input)?)
-                    }
-                    None => None,
-                };
-                if approved_pin.is_some() {
-                    // Inline trust is create-only and admin-only. Re-pinning
-                    // an existing device must use pin-approval, which checks
-                    // the recorded pending fingerprint.
-                    if id.is_some() {
-                        return Err(InventoryError::Input);
-                    }
-                }
-                let transport = input.inline_transport()?;
-                if transport == Transport::Ssh {
-                    input.role = Some(Role::Router);
-                }
-                let device_id = self.save_device(&mut tx, id, input).await?;
-                if let Some(pin) = approved_pin {
-                    sqlx::query(
-                        "UPDATE devices SET pinned_fingerprint = ?1, pending_fingerprint = NULL,
-                         pin_approved_by = ?2, pin_approved_at = unixepoch(), next_poll_at = 0, pin_transport = ?4
-                         WHERE id = ?3",
-                    )
-                    .bind(pin.as_slice())
-                    .bind(actor.identity().1)
-                    .bind(device_id)
-                    .bind(transport)
-                    .execute(&mut *tx)
-                    .await?;
-                    actor
-                        .record(&mut tx, "device.pin_approved", device_id)
-                        .await?;
-                }
-                (
-                    device_id,
-                    if id.is_some() {
-                        "device.updated"
-                    } else {
-                        "device.created"
-                    },
-                )
+            Change::SaveDevice(id, input) => {
+                self.save_device_change(&mut tx, actor, id, input).await?
+            }
+            Change::RetryPoll(id) => {
+                retry_poll::schedule_retry(&mut tx, id).await?;
+                (id, "device.poll_retry_scheduled")
             }
             Change::DeleteSite(id) | Change::DeleteDevice(id) => {
                 if matches!(change, Change::DeleteDevice(_)) && !actor.is_admin() {
