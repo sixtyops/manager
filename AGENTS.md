@@ -123,26 +123,30 @@ paseo run --workspace "$ws"
 
 Use an assigned worktree when the task provides one.
 
-## Octopus peers
+## Octopus collaborators
 
-Follow the [octopus workflow](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md)
-and the [peer operations SOP](docs/peer-operations-sop.md). The pickup loop
-is the only scheduler. Do not create wake jobs or delegate work.
+Follow the [octopus workflow](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md),
+[collaborators](https://github.com/isolson/agentic-processes/blob/master/docs/collaborators.md)
+and the [operations SOP](docs/peer-operations-sop.md). Several collaborators
+work one epic. Nobody directs anyone. `agentd` is the only PR scheduler. Do
+not create wake jobs or delegate work.
 
-Claim one outcome. Do the investigation, design, implementation, tests, PR,
-review fixes and delivery checks yourself. Keep the issue or epic body current
-with scope, evidence, blockers and next action. Commit durable rules to the
+Name your agent `collab: <area> #<epic> manager`. Claim one sub-issue: one
+issue, one PR, one agent. Record it in the epic body under `## Collaborators`
+as `- <agent short id> | #<sub-issue> | <files or area>`. Edit only your own
+lines. Do the investigation, design, implementation, tests, PR, review fixes
+and delivery checks yourself. The epic body (Collaborators, Interfaces,
+Decisions, Progress) is the shared state. Commit durable rules to the
 repository. Do not use agent memory.
 
-Before parallel edits, agree on inputs, outputs, file ownership and one
-boundary test. Record them on the issue. Each peer needs a distinct outcome,
-issue, worktree and PR. Neither directs the other. If files overlap or the
-boundary is unclear, one peer does the work.
+Before parallel edits, record file boundaries and one boundary test in the
+epic. Each collaborator needs its own sub-issue, worktree and PR. If files
+overlap or the boundary is unclear, one collaborator does the work.
 
 Finish active fixes first. Prioritize system functionality over website work.
 Preserve locks, budgets, cooldowns and round limits. Queue work at capacity.
-Use Paseo `auto` mode with safety review on. For human actions, send a Signal
-request through `ask-operator`.
+Use Paseo `auto` mode with safety review on. For human actions, run
+`~/repos/agentic-processes/scripts/ask-operator.sh "<question or step, <= 350 chars>"`.
 
 Read fresh `gh` state before reporting or acting on a PR. After a denied or
 failed command, read back state before retrying. Leave review threads to their
