@@ -590,7 +590,15 @@ async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() 
         .await
         .unwrap();
         sqlx::raw_sql(
-            "DROP TABLE ap_peer_hints;
+            "DROP TRIGGER firmware_rollout_held_evidence;
+             DROP TRIGGER firmware_member_evidence;
+             DROP TRIGGER firmware_attempt_last_phase;
+             DROP TABLE firmware_rollout_halt_evidence;
+             ALTER TABLE firmware_rollout_devices DROP COLUMN claim_id;
+             ALTER TABLE firmware_rollout_devices DROP COLUMN result_reason;
+             ALTER TABLE firmware_attempts DROP COLUMN observed_version;
+             ALTER TABLE firmware_attempts DROP COLUMN last_phase;
+             DROP TABLE ap_peer_hints;
              DROP VIEW firmware_success_times;
              DROP TABLE restored_firmware_successes;",
         )

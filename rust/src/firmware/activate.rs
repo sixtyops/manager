@@ -250,6 +250,11 @@ async fn hold_version(
     .bind(&attempt.target_version)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("UPDATE firmware_attempts SET observed_version=? WHERE id=?")
+        .bind(observed_version)
+        .bind(attempt.id)
+        .execute(&mut *tx)
+        .await?;
     attempt
         .transition(&mut *tx, State::Held, Some(outcome))
         .await?;
@@ -400,7 +405,7 @@ mod tests {
 
     async fn setup(state: &str) -> (SqlitePool, Attempt) {
         let db = SqlitePool::connect("sqlite::memory:").await.expect("db");
-        sqlx::query("CREATE TABLE firmware_attempts (id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL, artifact_sha256 TEXT NOT NULL, model TEXT NOT NULL, starting_version TEXT NOT NULL, target_version TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')")
+        sqlx::query("CREATE TABLE firmware_attempts (id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL, artifact_sha256 TEXT NOT NULL, model TEXT NOT NULL, starting_version TEXT NOT NULL, target_version TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, observed_version TEXT, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')")
             .execute(&db).await.expect("attempts");
         sqlx::raw_sql(include_str!("../../migrations/0002_auth.sql"))
             .execute(&db)

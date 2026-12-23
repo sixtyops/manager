@@ -274,10 +274,12 @@ fn snooze_label(until: i64, reason: Option<&str>) -> String {
 pub(super) mod overview;
 mod persistence;
 pub(super) mod present;
+mod result;
 mod schedule;
 #[cfg(test)]
 pub(crate) use persistence::create_scheduled;
 pub(crate) use persistence::members;
+use result::{hold_unverified_member, next_claim_id, record_result, success_is_verified};
 pub(crate) use schedule::next_window;
 
 /// True when a scheduled rollout must stay queued until `start_utc_ms`.
@@ -354,9 +356,13 @@ pub(super) async fn next_dispatch(
         tx.rollback().await?;
         return Ok(Decision::Snoozed);
     }
+    let claim_id = next_claim_id(&mut tx, rollout_id).await?;
     let updated = sqlx::query(
-        "UPDATE firmware_rollout_devices SET status='in_flight' WHERE rollout_id=? AND device_id=? AND status='pending'",
+        "UPDATE firmware_rollout_devices \
+         SET status='in_flight', claim_id=?, attempt_id=NULL, result_reason=NULL \
+         WHERE rollout_id=? AND device_id=? AND status='pending'",
     )
+    .bind(claim_id)
     .bind(rollout_id)
     .bind(head.device_id)
     .execute(&mut *tx)
@@ -373,132 +379,6 @@ pub(super) async fn next_dispatch(
     Ok(Decision::Dispatch {
         device_id: head.device_id,
     })
-}
-
-/// Record the head device's B7a attempt outcome. First failure holds.
-async fn success_is_verified(
-    tx: &mut sqlx::SqliteConnection,
-    rollout_id: i64,
-    device_id: i64,
-    attempt_id: Option<i64>,
-) -> Result<bool, RolloutError> {
-    let member_status: String = sqlx::query_scalar(
-        "SELECT status FROM firmware_rollout_devices WHERE rollout_id=? AND device_id=?",
-    )
-    .bind(rollout_id)
-    .bind(device_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let attempt = if let Some(attempt_id) = attempt_id {
-        sqlx::query("SELECT * FROM firmware_attempts WHERE id=?")
-            .bind(attempt_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(Attempt::try_from)
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(member_status == "in_flight"
-        && attempt.is_some_and(|attempt| {
-            attempt.device_id == device_id && attempt.state == AttemptState::Succeeded
-        }))
-}
-
-pub(super) async fn record_result(
-    db: &SqlitePool,
-    rollout_id: i64,
-    device_id: i64,
-    attempt_id: Option<i64>,
-    succeeded: bool,
-    reason: Option<&str>,
-) -> Result<Rollout, RolloutError> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let row = sqlx::query("SELECT * FROM firmware_rollouts WHERE id=?")
-        .bind(rollout_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    let rollout = rollout_from(&row)?;
-    if !matches!(rollout.status, Status::Running | Status::Held) {
-        return Err(RolloutError::Transition);
-    }
-    let head_pos: Option<i64> = sqlx::query_scalar(
-        "SELECT MIN(position) FROM firmware_rollout_devices WHERE rollout_id=? AND status!='succeeded'",
-    )
-    .bind(rollout_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let is_head = sqlx::query_scalar::<_, i64>(
-        "SELECT position FROM firmware_rollout_devices WHERE rollout_id=? AND device_id=?",
-    )
-    .bind(rollout_id)
-    .bind(device_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if Some(is_head) != head_pos {
-        return Err(RolloutError::Stale);
-    }
-    if succeeded {
-        if !success_is_verified(&mut tx, rollout_id, device_id, attempt_id).await? {
-            sqlx::query(
-                "UPDATE firmware_rollouts SET status='held', held_device_id=?, held_reason='unverified_attempt', \
-                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-            )
-            .bind(device_id)
-            .bind(rollout_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            return load(db, rollout_id).await;
-        }
-        sqlx::query(
-            "UPDATE firmware_rollout_devices SET status='succeeded', attempt_id=? WHERE rollout_id=? AND device_id=?",
-        )
-        .bind(attempt_id)
-        .bind(rollout_id)
-        .bind(device_id)
-        .execute(&mut *tx)
-        .await?;
-        let remaining: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM firmware_rollout_devices WHERE rollout_id=? AND status!='succeeded'",
-        )
-        .bind(rollout_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let status = if remaining == 0 {
-            "complete"
-        } else {
-            "running"
-        };
-        sqlx::query(
-            "UPDATE firmware_rollouts SET status=?, held_device_id=NULL, held_reason=NULL, \
-             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-        )
-        .bind(status)
-        .bind(rollout_id)
-        .execute(&mut *tx)
-        .await?;
-    } else {
-        sqlx::query(
-            "UPDATE firmware_rollout_devices SET status='failed', attempt_id=? WHERE rollout_id=? AND device_id=?",
-        )
-        .bind(attempt_id)
-        .bind(rollout_id)
-        .bind(device_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE firmware_rollouts SET status='held', held_device_id=?, held_reason=?, \
-             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-        )
-        .bind(device_id)
-        .bind(reason.unwrap_or("failed"))
-        .bind(rollout_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    load(db, rollout_id).await
 }
 
 /// Resume a held rollout at the failed device. Repeating with the same
@@ -597,6 +477,8 @@ pub(crate) use web::{
 pub(crate) use worker::spawn;
 
 #[cfg(test)]
+mod evidence_tests;
+#[cfg(test)]
 mod tests {
     use super::persistence::create;
     use super::*;
@@ -604,7 +486,7 @@ mod tests {
     use std::collections::HashSet;
     use std::str::FromStr;
 
-    fn target(device_id: i64, site: i64, kind: Kind, ip: &str) -> Target {
+    pub(super) fn target(device_id: i64, site: i64, kind: Kind, ip: &str) -> Target {
         Target {
             device_id,
             site_id: site,
@@ -619,7 +501,7 @@ mod tests {
             version: "1.15.1.55177".into(),
         }
     }
-    fn evidence() -> Vec<Evidence> {
+    pub(super) fn evidence() -> Vec<Evidence> {
         vec![Evidence {
             vendor: "tachyon".into(),
             model: "TNA-301".into(),
@@ -627,7 +509,7 @@ mod tests {
             target_version: "1.15.1.55177".into(),
         }]
     }
-    async fn pool() -> SqlitePool {
+    pub(super) async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
@@ -647,7 +529,7 @@ mod tests {
         .unwrap();
         pool
     }
-    async fn attempt(db: &SqlitePool, device_id: i64, state: &str) -> i64 {
+    pub(super) async fn attempt(db: &SqlitePool, device_id: i64, state: &str) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO firmware_attempts (device_id, artifact_sha256, model, starting_version, target_version, state) \
              VALUES (?, ?, 'TNA-301', '1.15.1.55177', '1.15.1.55177', ?) RETURNING id",
@@ -668,7 +550,7 @@ mod tests {
             target(5, 2, Kind::Ap, "192.0.2.20"),
         ]
     }
-    async fn started_rollout(db: &SqlitePool) -> i64 {
+    pub(super) async fn started_rollout(db: &SqlitePool) -> i64 {
         let id = create(
             db,
             "verify",

@@ -73,6 +73,11 @@ pub(super) async fn read(
         .await
         .map_err(unavailable)?;
         data["radios"] = json!(radios);
+        data["halt_evidence"] = json!(
+            rollout::present::halt_evidence(&mut tx, id, true)
+                .await
+                .map_err(unavailable)?
+        );
         let seconds: Option<f64> = sqlx::query_scalar(
             "SELECT avg(seconds) FROM (
                 SELECT unixepoch(updated_at)-unixepoch(created_at) AS seconds

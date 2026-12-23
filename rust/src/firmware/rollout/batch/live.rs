@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use sqlx::{Row, SqlitePool};
 
 use super::super::{
-    Rollout, RolloutError, Status, attempt_needs_proof, load, rollout_from, success_is_verified,
+    Rollout, RolloutError, Status, attempt_needs_proof, hold_unverified_member, load,
+    next_claim_id, rollout_from, success_is_verified,
 };
 use super::{MAX_WAVE_CONCURRENCY, WaveCandidate};
 use crate::firmware::attempt::Attempt;
@@ -132,6 +133,7 @@ pub(crate) async fn claim_wave(
     let active = usize::try_from(active).unwrap_or(usize::MAX);
     let slots = max_concurrent.saturating_sub(active);
     let mut claimed = Vec::with_capacity(slots);
+    let claim_id = next_claim_id(&mut tx, rollout_id).await?;
     // Recheck all live heads under the write lock before claiming any site.
     let mut heads = HashMap::new();
     for row in sqlx::query(SITE_HEADS)
@@ -152,9 +154,11 @@ pub(crate) async fn claim_wave(
             continue;
         };
         let updated = sqlx::query(
-            "UPDATE firmware_rollout_devices SET status='in_flight' \
+            "UPDATE firmware_rollout_devices \
+             SET status='in_flight', claim_id=?, attempt_id=NULL, result_reason=NULL \
              WHERE rollout_id=? AND device_id=? AND status='pending'",
         )
+        .bind(claim_id)
         .bind(rollout_id)
         .bind(candidate.device_id)
         .execute(&mut *tx)
@@ -195,7 +199,11 @@ pub(crate) async fn record_wave_result(
         .fetch_one(&mut *tx)
         .await?;
     let rollout = rollout_from(&row)?;
-    if !matches!(rollout.status, Status::Running | Status::Held) {
+    // A cancelled rollout still records the results of its in-flight members.
+    if !matches!(
+        rollout.status,
+        Status::Running | Status::Held | Status::Cancelled
+    ) {
         return Err(RolloutError::Transition);
     }
     let status: String = sqlx::query_scalar(
@@ -228,11 +236,13 @@ async fn apply_wave_outcome(
 ) -> Result<(), RolloutError> {
     if succeeded {
         if !success_is_verified(conn, rollout_id, device_id, attempt_id).await? {
+            hold_unverified_member(conn, rollout_id, device_id).await?;
             sqlx::query(
                 "UPDATE firmware_rollouts SET status='held', \
                  held_device_id=COALESCE(held_device_id, ?), \
                  held_reason=COALESCE(held_reason, 'unverified_attempt'), \
-                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+                 WHERE id=? AND status!='cancelled'",
             )
             .bind(device_id)
             .bind(rollout_id)
@@ -255,7 +265,7 @@ async fn apply_wave_outcome(
         .bind(rollout_id)
         .fetch_one(&mut *conn)
         .await?;
-        if remaining == 0 && rollout.status != Status::Held {
+        if remaining == 0 && rollout.status == Status::Running {
             sqlx::query(
                 "UPDATE firmware_rollouts SET status='complete', held_device_id=NULL, held_reason=NULL, \
                  updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
@@ -266,10 +276,12 @@ async fn apply_wave_outcome(
         }
     } else {
         sqlx::query(
-            "UPDATE firmware_rollout_devices SET status='failed', attempt_id=? \
+            "UPDATE firmware_rollout_devices \
+             SET status='failed', attempt_id=COALESCE(?, attempt_id), result_reason=? \
              WHERE rollout_id=? AND device_id=? AND status='in_flight'",
         )
         .bind(attempt_id)
+        .bind(reason.unwrap_or("failed"))
         .bind(rollout_id)
         .bind(device_id)
         .execute(&mut *conn)
@@ -278,7 +290,8 @@ async fn apply_wave_outcome(
             "UPDATE firmware_rollouts SET status='held', \
              held_device_id=COALESCE(held_device_id, ?), \
              held_reason=COALESCE(held_reason, ?), \
-             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+             WHERE id=? AND status!='cancelled'",
         )
         .bind(device_id)
         .bind(reason.unwrap_or("failed"))

@@ -306,6 +306,14 @@ def test_version_mismatch_releases_site_for_polling(target, admin_password):
             time.sleep(0.1)
         assert held["held_reason"] == "version_mismatch"
         assert held["held_device_id"] == cpe_id
+        failed, stopped = held["halt_evidence"][-2:]
+        assert (failed["event"], stopped["event"]) == ("member_failed", "rollout_held")
+        assert failed["device_id"] == cpe_id
+        assert failed["attempt_outcome"] == "version_mismatch"
+        assert failed["last_phase"] == "verifying"
+        assert failed["observed_version"] == RUNNING
+        live = client.get("/api/firmware/live").raise_for_status().json()
+        assert live["halt_evidence"] == [failed, stopped]
         assert writes == [(CPE_IP, "PUT", "/cgi.lua/update"), (CPE_IP, "POST", "/cgi.lua/update")]
         with sqlite3.connect(manager.db_path) as database:
             assert database.execute(

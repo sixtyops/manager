@@ -328,10 +328,8 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
                     outcome=CASE WHEN state='eligible' THEN 'interrupted_before_dispatch' ELSE ? END,
                     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state!='held'")
             .bind(reason).bind(id).execute(&mut *tx).await?;
-        sqlx::query("UPDATE firmware_rollout_devices SET status='held' WHERE attempt_id=?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query("UPDATE firmware_rollout_devices SET status='held',result_reason=?1 WHERE attempt_id=?2")
+            .bind(reason).bind(id).execute(&mut *tx).await?;
         sqlx::query(
             "UPDATE firmware_rollouts SET status='held',held_reason=?1,
                      held_device_id=(SELECT device_id FROM firmware_attempts WHERE id=?2),

@@ -63,6 +63,9 @@ pub(super) async fn bind_wave_grant(
     Ok(())
 }
 
+/// The hold reason when a member task ends without a result.
+const TASK_FAILED: &str = "wave_task_failed";
+
 async fn record_wave_join_error(
     db: &SqlitePool,
     rollout_id: i64,
@@ -70,9 +73,10 @@ async fn record_wave_join_error(
 ) -> Result<(), RolloutError> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
-        "UPDATE firmware_rollout_devices SET status='held' \
+        "UPDATE firmware_rollout_devices SET status='held', result_reason=? \
          WHERE rollout_id=? AND device_id=? AND status='in_flight'",
     )
+    .bind(TASK_FAILED)
     .bind(rollout_id)
     .bind(device_id)
     .execute(&mut *tx)
@@ -80,11 +84,12 @@ async fn record_wave_join_error(
     sqlx::query(
         "UPDATE firmware_rollouts SET status='held', \
          held_device_id=COALESCE(held_device_id, ?), \
-         held_reason=COALESCE(held_reason, 'wave_task_failed'), \
+         held_reason=COALESCE(held_reason, ?), \
          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
          WHERE id=? AND status IN ('queued','running','held')",
     )
     .bind(device_id)
+    .bind(TASK_FAILED)
     .bind(rollout_id)
     .execute(&mut *tx)
     .await?;
