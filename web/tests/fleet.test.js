@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deviceStatus, fleetRows, filterRows, firmwareState, snoozeLabel } from '../src/lib/fleet.js';
+import { deviceStatus, fleetRows, filterRows, firmwareState, peerDisplay, snoozeLabel } from '../src/lib/fleet.js';
 
 test('compare firmware numerically and distinguish older targets from missing evidence', () => {
   const target = '1.10.0.42';
@@ -143,4 +143,38 @@ test('snooze tooltip uses UTC epoch seconds and an optional reason', () => {
     snoozeLabel({ snooze_until, snooze_reason: 'Tower climb' }),
     'Snoozed until Dec 24 — Tower climb',
   );
+});
+
+test('peer hints are searchable and display helpers degrade per field', () => {
+  const hint = { model: 'TNA-303X', firmware: '1.12.0.3', system_name: 'Oak-Roof' };
+  const base = { vendor: 'unknown', model: 'unknown', firmware_version: null, role: 'cpe', status: 'online' };
+  const ap = { id: 1, ip: '10.0.0.1', vendor: 'tachyon', model: 'TNA-301', role: 'ap', status: 'online' };
+  const site = {
+    name: 'Ridge',
+    routers: [],
+    switches: [],
+    unlinked_cpes: [],
+    aps: [{ ...ap, cpes: [{ ...base, id: 2, ip: '10.0.0.2', peer_hint: hint }] }],
+  };
+  const rows = fleetRows(site, []);
+  for (const term of ['tna-303x', '1.12.0.3', 'oak-roof'])
+    assert.deepEqual(filterRows(rows, 'All', term).map(({ d }) => d.id), [2]);
+
+  const tip = 'Reported by AP 10.0.0.1. Unverified until Manager polls this radio directly.';
+  assert.deepEqual(peerDisplay({ ...base, peer_hint: hint }, ap), {
+    hinted: true, unverified: true, tip, name: 'Oak-Roof', model: 'TNA-303X', firmware: '1.12.0.3',
+  });
+  const partial = peerDisplay({ ...base, peer_hint: { model: 'TNA-303X' } }, undefined);
+  assert.equal(partial.model, 'TNA-303X');
+  assert.equal(partial.firmware, '—');
+  assert.equal(partial.name, undefined);
+  assert.match(partial.tip, /^Reported by parent AP\. /);
+  const none = peerDisplay({ ...base, peer_hint: null }, ap);
+  assert.deepEqual(none, {
+    hinted: false, unverified: true, tip: undefined, name: undefined, model: '—', firmware: '—',
+  });
+  const verified = peerDisplay({ ...base, vendor: 'tachyon', model: 'TNA-301', firmware_version: '1.1.0.1', peer_hint: null }, ap);
+  assert.equal(verified.unverified, false);
+  assert.equal(verified.model, 'TNA-301');
+  assert.equal(verified.firmware, '1.1.0.1');
 });

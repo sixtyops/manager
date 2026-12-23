@@ -61,8 +61,15 @@ pub(super) fn parse(props: &Json) -> Option<Vec<AssociatedPeer>> {
             };
             let model = string(row, "connectedSTAModelName")
                 .or_else(|| string(row, "model"))
+                .and_then(crate::read_contract::peer_text)
                 .map(str::to_owned);
-            Some(AssociatedPeer { mac, ipv4, model })
+            Some(AssociatedPeer {
+                mac,
+                ipv4,
+                model,
+                firmware: None,
+                system_name: None,
+            })
         })
         .collect()
 }

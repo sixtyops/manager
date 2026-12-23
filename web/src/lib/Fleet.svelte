@@ -9,7 +9,7 @@
   import ConfigJob from './ConfigJob.svelte';
   import { api, time, radioUrl, go, VENDOR_LABEL } from './api';
   import Snooze from './Snooze.svelte';
-  import { fleetRows, filterRows, snoozeLabel, canRetryPoll, retryPollTip, retryPoll } from './fleet';
+  import { fleetRows, filterRows, peerDisplay, snoozeLabel, canRetryPoll, retryPollTip, retryPoll } from './fleet';
   import { fleetExportUrl } from './snapshots';
   let { route, admin, viewer, stopped } = $props();
   let editor = $state(),
@@ -112,6 +112,7 @@
   {@const href = radioUrl(d.ip, http)}
   {@const canTrust = admin && d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport)}
   {@const named = d.hostname && d.hostname !== d.ip}
+  {@const peer = peerDisplay(d, parent)}
   {@const linked = parent && visibleIds.has(parent.id)}
   {@const details = 'details-' + d.id}
   {@const role =
@@ -138,10 +139,13 @@
         <div class="primary">
           {#if named}
             <label for={details}><span class="hostname" title={d.hostname}>{d.hostname}</span></label>
+          {:else if peer.name}
+            <label for={details}><span class="hostname hinted" title={peer.tip}>{peer.name}</span></label>
           {/if}
           <label for={details}><span class="role" title={role}>{d.role.toUpperCase()}</span></label>
         </div>
         {#if linked}<span class="sr-only">{role}</span>{/if}
+        {#if peer.hinted}<span class="sr-only">AP-reported, unverified</span>{/if}
       </div>
       <div class="address">
         {#if href}
@@ -160,8 +164,11 @@
     <div class="info">
       <div class="secondary">
         <label for={details}>
-          <span class="model" title={d.model || 'Device model unavailable'}>
-            <VendorMark vendor={d.vendor} /><span class="model-text">{d.model || '—'}</span>
+          <span class="model" title={peer.tip ?? (peer.model === '—' ? 'Device model unavailable' : peer.model)}>
+            <VendorMark vendor={d.vendor} />
+            {#if peer.hinted}
+              <span class="model-text hinted" title={peer.tip}>{peer.model}</span><span class="hint-tag">via AP</span>
+            {:else}<span class="model-text">{peer.model}</span>{/if}
           </span>
         </label>
         <span class="signals">
@@ -210,7 +217,7 @@
       {#snippet version()}
         <span class="version" title={firmware}>
           <Icon name="versions" /><span class="sr-only">Firmware</span>
-          <span class="running">{d.firmware_version || '—'}</span>
+          <span class="running" class:hinted={peer.hinted} title={peer.tip}>{peer.firmware}</span>
           {#if candidate}
             <span class="candidate" role="img" aria-label={firmware} title={firmware}>
               <Icon name="arrow" />
@@ -229,7 +236,9 @@
         {#if target && !candidate && state !== 'On target'}
           <small title={firmware}>{state === 'Above target' ? 'Ahead' : 'Target'} {target}</small>
         {:else if !target}
-          {#if state === 'No target'}<small class="gold" title={firmware}>
+          {#if state === 'No target' && !family && peer.unverified}<small class="hinted" title={firmware}>
+              Unverified
+            </small>{:else if state === 'No target'}<small class="gold" title={firmware}>
               {family ? 'Set target' : 'No family'}
             </small>{:else}<span class="sr-only">{state}</span>{/if}
         {/if}
