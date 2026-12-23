@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::read_contract::AssociatedPeer;
+use crate::read_contract::{AssociatedPeer, peer_text};
 
 #[cfg(feature = "bench")]
 pub(super) fn print_identity_failure(reason: &str) {
@@ -185,7 +185,21 @@ pub(super) fn parse_peers(document: &Value) -> Option<Vec<AssociatedPeer>> {
                     .unwrap_or_default()
                     .to_owned(),
                 ipv4: peer.get("ipv4").and_then(Value::as_str).map(str::to_owned),
-                model: peer.get("model").and_then(Value::as_str).map(str::to_owned),
+                model: peer
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .and_then(peer_text)
+                    .map(str::to_owned),
+                firmware: peer
+                    .get("fw")
+                    .and_then(Value::as_str)
+                    .and_then(peer_text)
+                    .map(super::normalize_firmux),
+                system_name: peer
+                    .get("system_name")
+                    .and_then(Value::as_str)
+                    .and_then(peer_text)
+                    .map(str::to_owned),
             })
             .collect(),
     )

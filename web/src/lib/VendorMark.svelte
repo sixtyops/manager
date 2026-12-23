@@ -3,6 +3,7 @@
   let { vendor } = $props();
   const key = $derived(vendor?.toLowerCase());
   const name = $derived(Object.hasOwn(VENDOR_LABEL, key) ? VENDOR_LABEL[key] : null);
+  const unknown = $derived(key === 'unknown');
 </script>
 
 {#if name}
@@ -34,7 +35,7 @@
       />
     {/if}
   </svg>
-{:else}
+{:else if !unknown}
   {@const label = vendor || 'Unknown vendor'}
   <span class="vendor-name">{label}</span>
   <span class="initial" role="img" aria-label={label} title={label}>{[...label][0].toUpperCase()}</span>

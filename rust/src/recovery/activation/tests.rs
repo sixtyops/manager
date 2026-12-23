@@ -548,7 +548,8 @@ async fn restore_exit_child() {
 /// Give a simulated pre-0049 backup the 0046 target table.
 async fn legacy_family_targets(backup: &mut SqliteConnection) {
     sqlx::raw_sql(
-        "DROP TRIGGER password_rotation_locks_device_update;
+        "ALTER TABLE devices DROP COLUMN poll_retry_after_ms;
+         DROP TRIGGER password_rotation_locks_device_update;
          DROP TRIGGER password_rotation_locks_device_delete;
          DROP TRIGGER password_rotation_locks_secret_versions;
          DROP TABLE password_rotations;
@@ -566,6 +567,10 @@ async fn legacy_family_targets(backup: &mut SqliteConnection) {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "One fixture walks each legacy backup version"
+)]
 async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() {
     for version in [43, 44, 45, 46, 47] {
         let root = tempfile::tempdir().unwrap();
@@ -585,7 +590,8 @@ async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() 
         .await
         .unwrap();
         sqlx::raw_sql(
-            "DROP VIEW firmware_success_times;
+            "DROP TABLE ap_peer_hints;
+             DROP VIEW firmware_success_times;
              DROP TABLE restored_firmware_successes;",
         )
         .execute(&mut backup)

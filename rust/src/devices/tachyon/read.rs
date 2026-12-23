@@ -617,6 +617,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_bounded_display_hints_without_rejecting_the_peer() {
+        let document = serde_json::json!({"wireless":{"peers":[
+            {"model":" TNA-301 ", "fw":"1.15.2 rev 55273", "system_name":" roof "},
+            {"model":" ", "fw":"bad\nvalue", "system_name":"x".repeat(256)}
+        ]}});
+        let peers = parse_peers(&document).unwrap();
+        assert_eq!(peers[0].model.as_deref(), Some("TNA-301"));
+        assert_eq!(peers[0].firmware.as_deref(), Some("1.15.2.55273"));
+        assert_eq!(peers[0].system_name.as_deref(), Some("roof"));
+        assert!(peers[1].model.is_none());
+        assert!(peers[1].firmware.is_none());
+        assert!(peers[1].system_name.is_none());
+    }
+
+    #[test]
     fn parses_uppercase_colon_mac_with_dotted_peer_address() {
         let document = serde_json::json!({"wireless": {"peers": [{
             "mac": "AA:BB:CC:DD:EE:FF", "ipv4": "192.0.2.41"

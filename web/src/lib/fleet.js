@@ -1,3 +1,5 @@
+import { shortTime } from './api.js';
+
 function versionParts(value, vendor) {
   const match = /^(\d+\.\d+(?:\.\d+){0,2})(?:[-._ ]?(beta|rc)(?:[-._]?(\d+))?|(STA))?$/i.exec(
     value?.trim().replace(' rev ', '.'),
@@ -76,6 +78,25 @@ export function deviceStatus(d) {
   return { icon: 'unknown', label: 'Status unknown', title: 'No recent connection status' };
 }
 
+export function hintTip(parent) {
+  return `Reported by ${parent?.ip ? 'AP ' + parent.ip : 'parent AP'}. Unverified until Manager polls this radio directly.`;
+}
+
+// Display-only labels for CPEs the AP reported but Manager has not verified.
+export function peerDisplay(d, parent) {
+  const hint = d.peer_hint ?? null;
+  const unverified = !!hint || d.model === 'unknown';
+  const model = d.model === 'unknown' ? '' : d.model;
+  return {
+    hinted: !!hint,
+    unverified,
+    tip: hint ? hintTip(parent) : undefined,
+    name: hint?.system_name,
+    model: hint ? (hint.model ?? '—') : model || '—',
+    firmware: hint ? (hint.firmware ?? '—') : d.firmware_version || '—',
+  };
+}
+
 export function fleetRows(site, families) {
   function row(d, parent) {
     const family = families?.find(
@@ -93,6 +114,9 @@ export function fleetRows(site, families) {
       d.hostname,
       d.vendor,
       d.model,
+      d.peer_hint?.model,
+      d.peer_hint?.firmware,
+      d.peer_hint?.system_name,
       d.role,
       d.firmware_version,
       target,
@@ -145,4 +169,22 @@ export function snoozeLabel(item) {
     timeZone: 'UTC',
   });
   return 'Snoozed until ' + date + (item.snooze_reason ? ' — ' + item.snooze_reason : '');
+}
+
+// Show Retry poll only for admins, when a poll error has pushed the next poll over a minute away.
+export function canRetryPoll(d, admin, now = Date.now()) {
+  return !!(admin && d.last_error && !d.pending_fingerprint && d.next_poll_at * 1000 > now + 60_000);
+}
+
+export function retryPollTip(d, busy = false) {
+  if (busy) return 'Retrying…';
+  const next = shortTime(d.next_poll_at);
+  return d.last_error === 'authentication_failed'
+    ? `Retry poll now. Paused 24h after failed login; next auto retry ${next}`
+    : `Retry poll now. ${d.last_error.replaceAll('_', ' ')} error; next auto retry ${next}`;
+}
+
+export async function retryPoll(api, d, refresh) {
+  await api(`devices/${d.id}/retry-poll`, {});
+  await refresh();
 }

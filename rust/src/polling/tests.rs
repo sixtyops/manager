@@ -242,6 +242,8 @@ fn move_peer(mac: &str, ipv4: Option<&str>) -> AssociatedPeer {
         mac: mac.into(),
         ipv4: ipv4.map(str::to_owned),
         model: Some("TNA-303X".into()),
+        firmware: None,
+        system_name: None,
     }
 }
 
@@ -1048,6 +1050,11 @@ async fn auth_failed_new_cpe_is_created_linked_once() {
     // the real vendor/model instead of failing verification forever.
     assert_eq!(row.3, "unknown");
     assert_eq!(row.4, "unknown");
+    let hint: String = sqlx::query_scalar("SELECT model FROM ap_peer_hints")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(hint, "TNA-303X");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE role = 'cpe'")
         .fetch_one(database.pool())
         .await
@@ -1060,6 +1067,61 @@ async fn auth_failed_new_cpe_is_created_linked_once() {
     .await
     .unwrap();
     assert_eq!(audit, 1);
+}
+
+#[tokio::test]
+async fn existing_unverified_peer_hints_refresh_without_probe_budget() {
+    let (_root, database, inventory, ap) = onboarding_fixture().await;
+    let mut peer = move_peer("02:00:00:00:00:62", Some("192.0.2.62"));
+    reconcile_ap_peers(
+        &inventory,
+        &ap,
+        std::slice::from_ref(&peer),
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| async { panic!("existing CPE read must not run") },
+        |_address, _deadline| async {
+            cpe_onboarding::NewPeerProbe::AuthenticationFailed { pin: [5_u8; 32] }
+        },
+    )
+    .await
+    .unwrap();
+
+    for firmware in ["old-placeholder", "updated-firmware"] {
+        peer.firmware = Some(firmware.into());
+        if firmware == "old-placeholder" {
+            sqlx::query("DELETE FROM ap_peer_hints")
+                .execute(database.pool())
+                .await
+                .unwrap();
+        }
+        let mut peers = (0..cpe_onboarding::MAX_NEW_CPES_PER_POLL)
+            .map(|index| {
+                move_peer(
+                    &format!("02:00:00:00:00:{:02x}", 80 + index),
+                    Some(&format!("192.0.2.{}", 80 + index)),
+                )
+            })
+            .collect::<Vec<_>>();
+        peers.push(peer.clone());
+        reconcile_ap_peers(
+            &inventory,
+            &ap,
+            &peers,
+            Instant::now() + Duration::from_secs(10),
+            |_target, _deadline| async { panic!("existing CPE read must not run") },
+            |address, _deadline| async move {
+                assert_ne!(address.to_string(), "192.0.2.62");
+                cpe_onboarding::NewPeerProbe::Unreachable
+            },
+        )
+        .await
+        .unwrap();
+        let hint: String = sqlx::query_scalar("SELECT firmware FROM ap_peer_hints")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(hint, firmware);
+    }
 }
 
 #[tokio::test]
@@ -1968,4 +2030,21 @@ async fn sync_cambium_site(database: &Database, ap_id: i64) -> i64 {
     }
     tx.commit().await.unwrap();
     id
+}
+
+#[cfg(feature = "bench")]
+#[test]
+fn bench_mac_relation_redacts_values_and_classifies_normalized_addresses() {
+    assert_eq!(
+        mac_relation("AA:BB:CC:DD:EE:10", "aa-bb-cc-dd-ee-10"),
+        "equal_after_normalize"
+    );
+    assert_eq!(
+        mac_relation("aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:17"),
+        "last_octet_offset=7"
+    );
+    assert_eq!(
+        mac_relation("aa:bb:cc:dd:ee:10", "00:11:22:33:44:55"),
+        "different"
+    );
 }
