@@ -18,15 +18,15 @@ pub(super) async fn next_claim_id(
     .await?)
 }
 
-/// Hold a member whose reported success has no matching verified attempt.
-/// Keep its own linked attempt; never link the unrelated one.
-pub(super) async fn hold_unverified_member(
+/// Record a reported success that has no matching verified attempt. The member
+/// stays in flight, so resume cannot retry it. Never link the unrelated attempt.
+pub(super) async fn record_unverified_member(
     tx: &mut sqlx::SqliteConnection,
     rollout_id: i64,
     device_id: i64,
 ) -> Result<(), RolloutError> {
     sqlx::query(
-        "UPDATE firmware_rollout_devices SET status='held', result_reason='unverified_attempt' \
+        "UPDATE firmware_rollout_devices SET result_reason='unverified_attempt' \
          WHERE rollout_id=? AND device_id=?",
     )
     .bind(rollout_id)
@@ -106,7 +106,7 @@ pub(super) async fn record_result(
     }
     if succeeded {
         if !success_is_verified(&mut tx, rollout_id, device_id, attempt_id).await? {
-            hold_unverified_member(&mut tx, rollout_id, device_id).await?;
+            record_unverified_member(&mut tx, rollout_id, device_id).await?;
             sqlx::query(
                 "UPDATE firmware_rollouts SET status='held', held_device_id=?, held_reason='unverified_attempt', \
                  updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status!='cancelled'",

@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use sqlx::{Row, SqlitePool};
 
 use super::super::{
-    Rollout, RolloutError, Status, attempt_needs_proof, hold_unverified_member, load,
-    next_claim_id, rollout_from, success_is_verified,
+    Rollout, RolloutError, Status, attempt_needs_proof, load, next_claim_id,
+    record_unverified_member, rollout_from, success_is_verified,
 };
 use super::{MAX_WAVE_CONCURRENCY, WaveCandidate};
 use crate::firmware::attempt::Attempt;
@@ -236,7 +236,7 @@ async fn apply_wave_outcome(
 ) -> Result<(), RolloutError> {
     if succeeded {
         if !success_is_verified(conn, rollout_id, device_id, attempt_id).await? {
-            hold_unverified_member(conn, rollout_id, device_id).await?;
+            record_unverified_member(conn, rollout_id, device_id).await?;
             sqlx::query(
                 "UPDATE firmware_rollouts SET status='held', \
                  held_device_id=COALESCE(held_device_id, ?), \

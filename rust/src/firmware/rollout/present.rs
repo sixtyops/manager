@@ -141,6 +141,7 @@ pub(in crate::firmware) struct HaltEvidence {
     pub device_id: Option<i64>,
     pub attempt_id: Option<i64>,
     pub reason: Option<String>,
+    pub detail: Option<String>,
     pub attempt_outcome: Option<String>,
     pub last_phase: Option<String>,
     pub observed_version: Option<String>,
@@ -154,10 +155,10 @@ pub(in crate::firmware) async fn halt_evidence(
     failures: bool,
 ) -> sqlx::Result<Vec<HaltEvidence>> {
     sqlx::query_as(
-        "SELECT seq, event, claim_id, device_id, attempt_id, reason, attempt_outcome,
+        "SELECT seq, event, claim_id, device_id, attempt_id, reason, detail, attempt_outcome,
                 last_phase, observed_version, recorded_at
          FROM firmware_rollout_halt_evidence
-         WHERE rollout_id=? AND (NOT ? OR event IN ('rollout_held','member_failed','member_held'))
+         WHERE rollout_id=? AND (NOT ? OR event IN ('rollout_held','member_failed','member_held','member_unverified'))
          ORDER BY seq",
     )
     .bind(rollout_id)

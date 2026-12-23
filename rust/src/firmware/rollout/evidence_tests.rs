@@ -160,7 +160,7 @@ async fn a_dispatch_error_keeps_the_linked_attempt_and_its_last_phase() {
     assert_eq!(
         summary(&later)[3..],
         [
-            ("member_pending", Some(1), Some(4), Some("dispatch_failed")),
+            ("member_pending", Some(1), Some(4), None),
             ("member_in_flight", Some(2), Some(4), None),
         ]
     );
@@ -195,14 +195,23 @@ async fn every_wave_member_keeps_its_own_reason_after_the_first_hold() {
             ("member_failed", Some(1), Some(2), Some("snapshot_failed")),
             ("rollout_held", Some(1), Some(2), Some("snapshot_failed")),
             ("member_failed", Some(1), Some(1), Some("site_busy")),
-            ("member_held", Some(1), Some(3), Some("unverified_attempt")),
+            (
+                "member_unverified",
+                Some(1),
+                Some(3),
+                Some("unverified_attempt")
+            ),
         ]
     );
     // Never link the unrelated attempt.
     assert_eq!(
         member(&db, id, 3).await,
-        ("held".into(), None, Some("unverified_attempt".into()))
+        ("in_flight".into(), None, Some("unverified_attempt".into()))
     );
+    // Resume retries the failed members only. The unverified one stays blocked.
+    resume(&db, id, "retry").await.unwrap();
+    assert_eq!(member(&db, id, 1).await.0, "pending");
+    assert_eq!(member(&db, id, 3).await.0, "in_flight");
 }
 
 #[tokio::test]
@@ -243,9 +252,84 @@ async fn late_results_after_cancellation_are_recorded_and_stay_cancelled() {
         [
             ("member_succeeded", Some(1), Some(1), None),
             ("member_succeeded", Some(1), Some(2), None),
-            ("member_held", Some(1), Some(3), Some("unverified_attempt")),
+            (
+                "member_unverified",
+                Some(1),
+                Some(3),
+                Some("unverified_attempt")
+            ),
         ]
     );
+}
+
+#[tokio::test]
+async fn cancellation_keeps_the_first_attempt_outcome() {
+    let db = pool().await;
+    let id = started_rollout(&db).await;
+    let attempt_id = attempt(&db, 4, "reconnecting").await;
+    link(&db, id, 4, attempt_id).await;
+    Attempt::load(&db, attempt_id)
+        .await
+        .unwrap()
+        .transition(&db, AttemptState::Held, Some("reconnect_failed"))
+        .await
+        .unwrap();
+    // Cancellation clears the held attempt before its result commits.
+    cancel(&db, id).await.unwrap();
+    assert_eq!(
+        Attempt::load(&db, attempt_id).await.unwrap().outcome,
+        Some("held_cancelled".into())
+    );
+    record_result(&db, id, 4, None, false, Some("dispatch_failed"))
+        .await
+        .unwrap();
+    let failed = rows(&db, id).await.pop().unwrap();
+    assert_eq!(failed.event, "member_failed");
+    assert_eq!(failed.attempt_outcome.as_deref(), Some("reconnect_failed"));
+    assert_eq!(failed.last_phase.as_deref(), Some("reconnecting"));
+}
+
+#[tokio::test]
+async fn an_ineligible_hold_carries_the_preflight_rejection() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("data/manager.db");
+    let database = crate::bootstrap::storage::Database::open(&path)
+        .await
+        .unwrap();
+    let secrets = crate::recovery::SecretStore::open(
+        database.pool().clone(),
+        root.path().join("keys"),
+        root.path().join("backups"),
+    )
+    .await
+    .unwrap();
+    let store = crate::firmware::Store::open(secrets, &path).await.unwrap();
+    let db = store.database.clone();
+    sqlx::query(
+        "INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, 'test.bin', 1)",
+    )
+    .bind("a".repeat(64))
+    .execute(&db)
+    .await
+    .unwrap();
+    let id = started_rollout(&db).await;
+    record_result(&db, id, 4, None, false, Some("flash failed"))
+        .await
+        .unwrap();
+    resume(&db, id, "retry").await.unwrap();
+    // An unresolved attempt blocks preflight before any device read.
+    attempt(&db, 4, "held").await;
+    assert!(!crate::firmware::dispatch::head_is_eligible(&store, id, 4, "", "", "").await);
+    next_dispatch(&db, id, 100, false, false).await.unwrap();
+    let held = rows(&db, id).await.pop().unwrap();
+    assert_eq!(held.event, "rollout_held");
+    assert_eq!(held.reason.as_deref(), Some("ineligible"));
+    assert_eq!(
+        held.detail.as_deref(),
+        Some("Firmware work or recovery blocks this device.")
+    );
+    // The member has no current claim or attempt.
+    assert_eq!((held.claim_id, held.attempt_id), (None, None));
 }
 
 #[tokio::test]

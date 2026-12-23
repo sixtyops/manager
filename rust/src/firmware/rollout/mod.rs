@@ -279,7 +279,7 @@ mod schedule;
 #[cfg(test)]
 pub(crate) use persistence::create_scheduled;
 pub(crate) use persistence::members;
-use result::{hold_unverified_member, next_claim_id, record_result, success_is_verified};
+use result::{next_claim_id, record_result, record_unverified_member, success_is_verified};
 pub(crate) use schedule::next_window;
 
 /// True when a scheduled rollout must stay queued until `start_utc_ms`.
@@ -418,14 +418,14 @@ pub(super) async fn resume(
         return Err(RolloutError::Transition);
     }
     sqlx::query(
-        "UPDATE firmware_rollout_devices SET status='pending' WHERE rollout_id=? AND status IN ('failed','held')",
+        "UPDATE firmware_rollout_devices SET status='pending', result_reason=NULL WHERE rollout_id=? AND status IN ('failed','held')",
     )
     .bind(rollout_id)
     .execute(&mut *tx)
     .await?;
     if let Some(device_id) = current.held_device_id {
         sqlx::query(
-            "UPDATE firmware_rollout_devices SET status='pending' WHERE rollout_id=? AND device_id=? AND status!='succeeded'",
+            "UPDATE firmware_rollout_devices SET status='pending', result_reason=NULL WHERE rollout_id=? AND device_id=? AND status!='succeeded'",
         )
         .bind(rollout_id)
         .bind(device_id)
