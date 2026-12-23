@@ -240,8 +240,8 @@ async fn head(db: &SqlitePool, rollout_id: i64) -> Result<Option<Member>, Rollou
     }))
 }
 
-async fn hold(
-    db: &SqlitePool,
+async fn hold<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     rollout_id: i64,
     device_id: Option<i64>,
     reason: &str,
@@ -256,6 +256,32 @@ async fn hold(
     .bind(rollout_id)
     .execute(db)
     .await?;
+    Ok(())
+}
+
+/// The rejection when the approved plan images fail their check.
+const ARTIFACTS_NOT_READY: &str = "Firmware images are missing or changed.";
+
+/// Hold a rollout at a member that failed preflight. Record the rejection in
+/// the same transaction.
+async fn hold_ineligible(
+    db: &SqlitePool,
+    rollout_id: i64,
+    device_id: i64,
+    rejection: &str,
+) -> Result<(), RolloutError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "UPDATE firmware_rollout_devices SET result_reason=? \
+         WHERE rollout_id=? AND device_id=? AND status='pending'",
+    )
+    .bind(rejection)
+    .bind(rollout_id)
+    .bind(device_id)
+    .execute(&mut *tx)
+    .await?;
+    hold(&mut *tx, rollout_id, Some(device_id), "ineligible").await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -289,14 +315,26 @@ pub(super) fn not_yet_open(rollout: &Rollout, now_utc_ms: i64) -> bool {
         || rollout.start_utc_ms.is_some_and(|start| now_utc_ms < start)
 }
 
-/// Decide the next dispatch. Stop, cutoff, or failed live eligibility
-/// freezes the rollout at the head; nothing later is dispatched.
+/// Decide the next dispatch with no preflight detail.
 pub(super) async fn next_dispatch(
     db: &SqlitePool,
     rollout_id: i64,
     now_utc_ms: i64,
     stopped: bool,
     eligible: bool,
+) -> Result<Decision, RolloutError> {
+    let rejection = (!eligible).then_some("Firmware preflight failed.");
+    decide(db, rollout_id, now_utc_ms, stopped, rejection).await
+}
+
+/// Decide the next dispatch. Stop, cutoff, or failed live eligibility
+/// freezes the rollout at the head; nothing later is dispatched.
+async fn decide(
+    db: &SqlitePool,
+    rollout_id: i64,
+    now_utc_ms: i64,
+    stopped: bool,
+    rejection: Option<&str>,
 ) -> Result<Decision, RolloutError> {
     let rollout = load(db, rollout_id).await?;
     match rollout.status {
@@ -322,8 +360,6 @@ pub(super) async fn next_dispatch(
         Some("stop")
     } else if now_utc_ms >= rollout.cutoff_utc_ms {
         Some("cutoff")
-    } else if !eligible {
-        Some("ineligible")
     } else {
         None
     };
@@ -332,6 +368,13 @@ pub(super) async fn next_dispatch(
         return Ok(Decision::Held {
             device_id: Some(head.device_id),
             reason: reason.into(),
+        });
+    }
+    if let Some(rejection) = rejection {
+        hold_ineligible(db, rollout_id, head.device_id, rejection).await?;
+        return Ok(Decision::Held {
+            device_id: Some(head.device_id),
+            reason: "ineligible".into(),
         });
     }
     if let Some(attempt_id) = head.attempt_id {

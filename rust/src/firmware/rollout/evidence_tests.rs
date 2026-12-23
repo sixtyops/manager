@@ -319,8 +319,29 @@ async fn an_ineligible_hold_carries_the_preflight_rejection() {
     resume(&db, id, "retry").await.unwrap();
     // An unresolved attempt blocks preflight before any device read.
     attempt(&db, 4, "held").await;
-    assert!(!crate::firmware::dispatch::head_is_eligible(&store, id, 4, "", "", "").await);
-    next_dispatch(&db, id, 100, false, false).await.unwrap();
+    let rejection = crate::firmware::dispatch::check_head(&store, id, 4, "", "", "")
+        .await
+        .unwrap_err();
+    // Stop and cutoff take precedence over a rejection.
+    for (now, stopped, reason) in [(100, true, "stop"), (9_999, false, "cutoff")] {
+        sqlx::query("UPDATE firmware_rollouts SET status='running' WHERE id=?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        decide(&db, id, now, stopped, Some(&rejection))
+            .await
+            .unwrap();
+        let held = rows(&db, id).await.pop().unwrap();
+        assert_eq!(held.reason.as_deref(), Some(reason));
+        assert_eq!(held.detail, None);
+    }
+    sqlx::query("UPDATE firmware_rollouts SET status='running' WHERE id=?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    decide(&db, id, 100, false, Some(&rejection)).await.unwrap();
     let held = rows(&db, id).await.pop().unwrap();
     assert_eq!(held.event, "rollout_held");
     assert_eq!(held.reason.as_deref(), Some("ineligible"));

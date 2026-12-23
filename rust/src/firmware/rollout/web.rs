@@ -17,8 +17,8 @@ use super::super::{
 };
 use super::present::{api_error, audit, grant_is_active, rollout_error, view};
 use super::{
-    Decision, Evidence, Kind, Status, Target, cancel, load, next_dispatch, not_yet_open,
-    persistence, record_result, resume,
+    ARTIFACTS_NOT_READY, Decision, Evidence, Kind, Status, Target, cancel, decide, load,
+    next_dispatch, not_yet_open, persistence, record_result, resume,
 };
 
 mod advance;
@@ -477,10 +477,10 @@ async fn step(
     if !stopped && rollout.scheduled {
         super::present::check_dispatch_weather(store).await?;
     }
-    let eligible = if stopped
-        || (rollout.status == Status::Queued && !plan_artifacts_ready(store, &rollout).await)
-    {
-        false
+    let checked = if stopped {
+        Ok(())
+    } else if rollout.status == Status::Queued && !plan_artifacts_ready(store, &rollout).await {
+        Err(ARTIFACTS_NOT_READY.to_owned())
     } else if let Some((head_id, sha256, starting_version, target_version)) =
         sqlx::query_as::<_, (i64, String, String, String)>(
             "SELECT device_id, artifact_sha256, starting_version, target_version \
@@ -497,7 +497,7 @@ async fn step(
             )
         })?
     {
-        dispatch::head_is_eligible(
+        dispatch::check_head(
             store,
             id,
             head_id,
@@ -507,10 +507,11 @@ async fn step(
         )
         .await
     } else {
-        true
+        Ok(())
     };
     let now_utc_ms = Timestamp::now().as_millisecond();
-    let decision = next_dispatch(&store.database, id, now_utc_ms, stopped, eligible)
+    let rejection = checked.as_ref().err().map(String::as_str);
+    let decision = decide(&store.database, id, now_utc_ms, stopped, rejection)
         .await
         .map_err(|error| rollout_error(&error))?;
     if let Decision::Dispatch { device_id } = decision {

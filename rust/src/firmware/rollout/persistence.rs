@@ -269,7 +269,7 @@ pub(super) async fn release_weather_claim(
 ) -> Result<(), RolloutError> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let released = sqlx::query(
-        "UPDATE firmware_rollout_devices SET status='pending'
+        "UPDATE firmware_rollout_devices SET status='pending', result_reason='weather_hold'
          WHERE rollout_id=? AND device_id=? AND status='in_flight'",
     )
     .bind(rollout_id)

@@ -148,14 +148,16 @@ pub(super) async fn device_context(
     })
 }
 
-pub(in crate::firmware) async fn head_is_eligible(
+/// Run the live preflight for one rollout member. Return the rejection so the
+/// caller can record it with the hold.
+pub(in crate::firmware) async fn check_head(
     store: &Store,
     rollout_id: i64,
     device_id: i64,
     sha256: &str,
     starting_version: &str,
     target_version: &str,
-) -> bool {
+) -> Result<(), String> {
     if let Err((status, Json(body))) = preflight_device(
         store,
         device_id,
@@ -174,27 +176,9 @@ pub(in crate::firmware) async fn head_is_eligible(
             reason,
             "firmware preflight rejected"
         );
-        // The hold evidence carries this reason. A lost note never admits the device.
-        if let Err(error) = sqlx::query(
-            "UPDATE firmware_rollout_devices SET result_reason=? \
-             WHERE rollout_id=? AND device_id=? AND status='pending'",
-        )
-        .bind(reason)
-        .bind(rollout_id)
-        .bind(device_id)
-        .execute(&store.database)
-        .await
-        {
-            tracing::error!(
-                rollout_id,
-                device_id,
-                ?error,
-                "firmware.preflight_note_failed"
-            );
-        }
-        return false;
+        return Err(reason.to_owned());
     }
-    true
+    Ok(())
 }
 
 async fn exact_approval(

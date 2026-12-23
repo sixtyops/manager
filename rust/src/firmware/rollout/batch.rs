@@ -18,7 +18,8 @@ use sqlx::SqlitePool;
 use tokio::task::JoinSet;
 
 use super::{
-    Rollout, RolloutError, Status, hold, load, not_yet_open, persistence::release_weather_claim,
+    Rollout, RolloutError, Status, hold, hold_ineligible, load, not_yet_open,
+    persistence::release_weather_claim,
 };
 use crate::{
     auth::Admin,
@@ -187,11 +188,11 @@ pub(super) async fn execute_wave(
     }
     if rollout.status == Status::Queued && !super::web::plan_artifacts_ready(store, &rollout).await
     {
-        hold(
+        hold_ineligible(
             &store.database,
             id,
-            Some(first_candidate.device_id),
-            "ineligible",
+            first_candidate.device_id,
+            super::ARTIFACTS_NOT_READY,
         )
         .await
         .map_err(|error| err_response(&error))?;
@@ -199,7 +200,7 @@ pub(super) async fn execute_wave(
     }
     let mut eligible = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        if dispatch::head_is_eligible(
+        if let Err(rejection) = dispatch::check_head(
             store,
             id,
             candidate.device_id,
@@ -209,13 +210,12 @@ pub(super) async fn execute_wave(
         )
         .await
         {
-            eligible.push(candidate);
-        } else {
-            hold(&store.database, id, Some(candidate.device_id), "ineligible")
+            hold_ineligible(&store.database, id, candidate.device_id, &rejection)
                 .await
                 .map_err(|error| err_response(&error))?;
             return Ok(());
         }
+        eligible.push(candidate);
     }
 
     bind_wave_grant(&store.database, &rollout)

@@ -38,7 +38,7 @@ pub(super) use readback::readback;
 mod reconnect;
 mod vendor;
 use super::leases::{Reservation, SiteLease, wait_for_read_lease};
-pub(super) use driver::head_is_eligible;
+pub(super) use driver::check_head;
 pub(crate) use driver::plan_digest;
 use driver::{Preflighted, preflight_device};
 use gate::WriteGate;
