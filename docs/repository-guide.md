@@ -29,6 +29,7 @@
 
 ## Engineering, vendor drivers, and test suites
 
+- [Local offline developer tutorial](local-tutorial.md) — build, run on loopback with an isolated workspace, and run offline checks with no live devices
 - [Rust standards](rust-standards.md) — crate layout, error handling, async cancellation, safety, and CI Cargo gates
 - [Vendor onboarding guide](vendor-onboarding.md) — model/vendor status matrix, touchpoints, and `lint_vendors.py` rules
 - Vendor protocol sheets: [Tachyon](vendors/tachyon.md) · [Cambium ePMP](vendors/cambium.md) · [Ubiquiti Wave](vendors/ubiquiti.md) · [MikroTik RouterOS](vendors/mikrotik.md) · [Template](vendors/_template.md)

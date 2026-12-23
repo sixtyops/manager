@@ -23,7 +23,7 @@ Capabilities below match [`rust/src/devices/registry.rs`](rust/src/devices/regis
 
 - **Operators:** [Deployment](docs/deployment.md) · [MCP server setup](docs/mcp-setup.md) · [Scheduled rollout logic](docs/rollout-logic.md) · [Disaster recovery design](docs/design/1261-manager-dr.md)
 - **Product & architecture:** [North Star](docs/north-star.md) · [Repository & API guide](docs/repository-guide.md) · [UI principles](docs/ui-principles.md) · [Archived v1 dashboard](docs/v1-dashboard/README.md)
-- **Contributors & drivers:** [Vendor onboarding](docs/vendor-onboarding.md) · [Rust standards](docs/rust-standards.md) · [Acceptance suite](acceptance/README.md) · [Changelog](CHANGELOG.md)
+- **Contributors & drivers:** [Local developer tutorial](docs/local-tutorial.md) · [Vendor onboarding](docs/vendor-onboarding.md) · [Rust standards](docs/rust-standards.md) · [Acceptance suite](acceptance/README.md) · [Changelog](CHANGELOG.md)
 
 ## Local development
 

@@ -28,7 +28,7 @@ payloads. The caller resolves template variables before sending the request.
 The deferred template slice will add Manager-side resolution from inventory or
 draft input. See [#1162](https://github.com/sixtyops/manager/issues/1162).
 Both forms use the [same field schema](../standards/capability/README.md#drafts).
-Pass exact B6 secret references in supported fields. Manager checks that each
+Pass exact secret store references in supported fields. Manager checks that each
 version is verified and usable.
 
 ## Response

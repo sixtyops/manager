@@ -6,13 +6,16 @@
 
 **Detail**
 
-`Draft::standard` takes the B8a fields object. `Draft::template` takes an
+`Draft::standard` takes the standards fields object. `Draft::template` takes an
 object with a single `fields` property. Resolve template variables before
 validation. Both entry points use the same field schema.
 
 | Field | Value |
 | --- | --- |
 | `ntp`, `syslog` | One hostname or IP address |
+| `timezone` | One IANA name (for example `America/Chicago`) or POSIX TZ string (1 to 64 ASCII characters) |
+| `dns` | An array of 1 to 4 unique IP addresses |
+| `client_isolation`, `https_only` | Boolean (`true` or `false`) |
 | `channel` | A positive integer that fits in 16 bits |
 | `snmp` | `{"secret":{"id":"reference","version":1}}` |
 | `admin_radius`, `subscriber_radius` | An object with a `server` hostname or IP address and a `secret` reference |
@@ -20,7 +23,7 @@ validation. Both entry points use the same field schema.
 | `association` | An object with a `mode` and an ordered list of distinct `access_points` |
 
 A secret reference contains a nonempty `id` and a positive `version`. Preview
-must check whether the exact B6 version is usable and redact references in
+must check whether the exact secret store version is usable and redact references in
 its response. For account passwords, capability assessment uses the
 resolved version to check byte length and required character classes.
 The caller supplies the password in a zeroizing buffer. Errors contain no
