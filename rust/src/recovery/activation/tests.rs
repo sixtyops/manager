@@ -595,6 +595,7 @@ async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() 
              DROP TRIGGER firmware_member_unverified_evidence;
              DROP TRIGGER firmware_attempt_last_phase;
              DROP TABLE firmware_rollout_halt_evidence;
+             ALTER TABLE firmware_rollouts DROP COLUMN held_detail;
              ALTER TABLE firmware_rollout_devices DROP COLUMN claim_id;
              ALTER TABLE firmware_rollout_devices DROP COLUMN result_reason;
              ALTER TABLE firmware_attempts DROP COLUMN observed_version;

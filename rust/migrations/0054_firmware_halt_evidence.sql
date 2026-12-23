@@ -5,6 +5,7 @@
 ALTER TABLE firmware_attempts ADD COLUMN last_phase TEXT;
 ALTER TABLE firmware_attempts ADD COLUMN first_outcome TEXT;
 ALTER TABLE firmware_attempts ADD COLUMN observed_version TEXT;
+ALTER TABLE firmware_rollouts ADD COLUMN held_detail TEXT;
 ALTER TABLE firmware_rollout_devices ADD COLUMN result_reason TEXT;
 ALTER TABLE firmware_rollout_devices ADD COLUMN claim_id INTEGER;
 
@@ -88,7 +89,7 @@ BEGIN
     SELECT NEW.id, NEW.window_key, 'rollout_held',
            CASE WHEN d.status != 'pending' THEN d.claim_id END, NEW.held_device_id,
            a.id, NEW.held_reason,
-           CASE WHEN NEW.held_reason = 'ineligible' THEN d.result_reason END,
+           CASE WHEN NEW.held_reason = 'ineligible' THEN NEW.held_detail END,
            COALESCE(a.first_outcome, a.outcome), a.last_phase, a.observed_version
     FROM (SELECT 1)
     LEFT JOIN firmware_rollout_devices d

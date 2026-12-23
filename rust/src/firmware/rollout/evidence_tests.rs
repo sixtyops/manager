@@ -351,6 +351,15 @@ async fn an_ineligible_hold_carries_the_preflight_rejection() {
     );
     // The member has no current claim or attempt.
     assert_eq!((held.claim_id, held.attempt_id), (None, None));
+
+    // A claim orphaned by a restart is still in flight. Its hold has the detail.
+    let orphan = claimed_wave(&db).await;
+    decide(&db, orphan, 100, false, Some("Device is offline."))
+        .await
+        .unwrap();
+    let held = rows(&db, orphan).await.pop().unwrap();
+    assert_eq!(held.detail.as_deref(), Some("Device is offline."));
+    assert_eq!(held.claim_id, Some(1));
 }
 
 #[tokio::test]

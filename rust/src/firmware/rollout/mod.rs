@@ -240,8 +240,8 @@ async fn head(db: &SqlitePool, rollout_id: i64) -> Result<Option<Member>, Rollou
     }))
 }
 
-async fn hold<'e>(
-    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+async fn hold(
+    db: &SqlitePool,
     rollout_id: i64,
     device_id: Option<i64>,
     reason: &str,
@@ -262,26 +262,23 @@ async fn hold<'e>(
 /// The rejection when the approved plan images fail their check.
 const ARTIFACTS_NOT_READY: &str = "Firmware images are missing or changed.";
 
-/// Hold a rollout at a member that failed preflight. Record the rejection in
-/// the same transaction.
+/// Hold a rollout at a member that failed preflight and record the rejection.
 async fn hold_ineligible(
     db: &SqlitePool,
     rollout_id: i64,
     device_id: i64,
     rejection: &str,
 ) -> Result<(), RolloutError> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
-        "UPDATE firmware_rollout_devices SET result_reason=? \
-         WHERE rollout_id=? AND device_id=? AND status='pending'",
+        "UPDATE firmware_rollouts SET status='held', held_device_id=?, held_reason='ineligible', \
+         held_detail=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+         WHERE id=? AND status IN ('queued','running')",
     )
+    .bind(device_id)
     .bind(rejection)
     .bind(rollout_id)
-    .bind(device_id)
-    .execute(&mut *tx)
+    .execute(db)
     .await?;
-    hold(&mut *tx, rollout_id, Some(device_id), "ineligible").await?;
-    tx.commit().await?;
     Ok(())
 }
 
