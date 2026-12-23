@@ -76,8 +76,8 @@ review, CI, sign-off and all other [merge gates](peer-operations-sop.md#review-m
 pass on the current head. A merge grants no release or deployment authority.
 Keep the Treehouse production fleet out of scope.
 
-Each [peer](../AGENTS.md#octopus-peers) claims one outcome and does the work,
-including review fixes and delivery checks. The pickup loop is the only scheduler.
+Each [collaborator](../AGENTS.md#octopus-collaborators) claims one sub-issue and does the work,
+including review fixes and delivery checks. `agentd` is the only PR scheduler.
 
 ## Gaps, in priority order
 
