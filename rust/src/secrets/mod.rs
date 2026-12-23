@@ -4,6 +4,7 @@ use zeroize::Zeroizing;
 
 use crate::recovery::{SecretStore, StoreError};
 
+pub(crate) mod openbao;
 pub(crate) mod password;
 pub(crate) mod rotation;
 

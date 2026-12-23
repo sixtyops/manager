@@ -218,10 +218,20 @@ fn station(row: &Value) -> Option<AssociatedPeer> {
             station_ipv4(row),
         )
     };
+    let identity = row.pointer("/common/identification").unwrap_or(row);
+    let hint = |key: &str| {
+        identity
+            .get(key)?
+            .as_str()
+            .and_then(crate::read_contract::peer_text)
+            .map(str::to_owned)
+    };
     Some(AssociatedPeer {
         mac,
         ipv4: ipv4.map(|ip| ip.to_string()),
-        model: None,
+        model: hint("model"),
+        firmware: hint("firmwareVersion"),
+        system_name: hint("hostname"),
     })
 }
 
@@ -350,6 +360,21 @@ mod tests {
             macs(br#"{"interfaces":[{"stations":[{"remote":{"mac":"ac:8b:a9:bf:c7:96","ipAddresses":["192.0.2.50"]}}]}]}"#),
             vec![("AC:8B:A9:BF:C7:96".to_string(), Some("192.0.2.50".to_string()))]
         );
+    }
+
+    #[test]
+    fn reads_display_hints_from_the_station_identity() {
+        let peers = parse(
+            br#"{"stations":[{"common":{"identification":{
+            "mac":"02:00:00:00:00:01","model":"Wave-Nano",
+            "firmwareVersion":"3.3.0","hostname":" roof "
+        }}}]}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(peers[0].model.as_deref(), Some("Wave-Nano"));
+        assert_eq!(peers[0].firmware.as_deref(), Some("3.3.0"));
+        assert_eq!(peers[0].system_name.as_deref(), Some("roof"));
     }
 
     #[test]

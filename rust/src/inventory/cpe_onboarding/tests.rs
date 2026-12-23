@@ -320,6 +320,76 @@ fn clock_at(offset_ms: i64) -> ClockReading {
     }
 }
 
+async fn topology_cpe(inventory: &Inventory) -> serde_json::Value {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+
+    let app = TowerToHyperService::new(super::super::router(inventory.clone()));
+    let request = Request::get("/api/topology").body(Body::empty()).unwrap();
+    let response = app.call(request).await.unwrap();
+    assert!(response.status().is_success());
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let topology: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let ap = &topology["sites"][0]["aps"][0];
+    assert_eq!(ap.get("peer_hint"), Some(&serde_json::Value::Null));
+    ap["cpes"][0].clone()
+}
+
+async fn check_unverified_peer_hints(fixture: &Fixture) {
+    assert_eq!(
+        topology_cpe(&fixture.inventory).await.get("peer_hint"),
+        Some(&serde_json::Value::Null)
+    );
+    let ap = fixture
+        .inventory
+        .poll_device(fixture.ap_id, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut peer = crate::read_contract::AssociatedPeer {
+        mac: "02:00:00:00:00:50".into(),
+        ipv4: Some("192.0.2.50".into()),
+        model: Some("TNA-303X".into()),
+        firmware: None,
+        system_name: None,
+    };
+    fixture
+        .inventory
+        .record_peer_hint(&ap.fence(), &peer.mac, "192.0.2.50".parse().unwrap(), &peer)
+        .await
+        .unwrap();
+    assert_eq!(
+        topology_cpe(&fixture.inventory).await["peer_hint"],
+        serde_json::json!({"model":"TNA-303X"})
+    );
+    peer.firmware = Some("1.15.2.55273".into());
+    peer.system_name = Some("roof".into());
+    fixture
+        .inventory
+        .record_peer_hint(&ap.fence(), &peer.mac, "192.0.2.50".parse().unwrap(), &peer)
+        .await
+        .unwrap();
+    let row = topology_cpe(&fixture.inventory).await;
+    assert_eq!(
+        row["peer_hint"],
+        serde_json::json!({
+            "model": "TNA-303X", "firmware": "1.15.2.55273", "system_name": "roof"
+        })
+    );
+    assert_eq!(row["vendor"], "unknown");
+    assert_eq!(row["model"], "unknown");
+    assert!(row["firmware_version"].is_null() && row["hostname"].is_null());
+    let spec = crate::devices::registry::find_model(
+        row["vendor"].as_str().unwrap(),
+        row["model"].as_str().unwrap(),
+    );
+    assert!(!spec.is_some_and(|m| m.supports_firmware || m.supports_config_write));
+}
+
 #[tokio::test]
 async fn auth_failed_auto_cpe_recovers_after_credential_rotation() {
     let fixture = Fixture::new().await;
@@ -333,6 +403,7 @@ async fn auth_failed_auto_cpe_recovers_after_credential_rotation() {
         .await
         .unwrap()
         .unwrap();
+    check_unverified_peer_hints(&fixture).await;
     let queue = Queue::new(fixture.inventory.store.database.clone(), TestAudit, || {
         clock_at(0)
     })
@@ -385,6 +456,10 @@ async fn auth_failed_auto_cpe_recovers_after_credential_rotation() {
         .unwrap();
     assert_eq!(next_poll_at, 0);
 
+    assert_eq!(
+        topology_cpe(&fixture.inventory).await["peer_hint"]["system_name"],
+        "roof"
+    );
     // The next poll re-discovers the real identity and verifies cleanly.
     let commit = claim_and_record(
         &queue,
@@ -395,6 +470,10 @@ async fn auth_failed_auto_cpe_recovers_after_credential_rotation() {
     )
     .await;
     assert!(commit.applied && commit.verified);
+    assert_eq!(
+        topology_cpe(&fixture.inventory).await.get("peer_hint"),
+        Some(&serde_json::Value::Null)
+    );
     let saved: (String, String, String, String, String) = sqlx::query_as(
         "SELECT vendor, model, verified_serial, measured_status, role FROM devices WHERE id = ?",
     )

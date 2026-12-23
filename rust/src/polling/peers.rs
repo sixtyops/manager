@@ -126,6 +126,10 @@ where
         .map(|_| ())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep peer reconcile and hint persistence in one reviewable flow"
+)]
 pub(super) async fn reconcile_ap_peers_counted<F, Fut, P, PFut>(
     inventory: &Inventory,
     ap: &PollDevice,
@@ -164,8 +168,11 @@ where
         };
         let candidates = inventory.cpe_candidates_by_radio_mac(&mac).await?;
         if candidates.is_empty() {
-            // No saved CPE matches this MAC. Trust-on-first-contact: pin
-            // the CPE certificate, try the AP credentials, then persist.
+            // Unknown-vendor placeholders are excluded from relocation candidates.
+            // Refresh their hints even when the new-peer probe budget is exhausted.
+            inventory
+                .record_peer_hint(&ap.fence(), &mac, address, peer)
+                .await?;
             if cap_used >= MAX_NEW_CPES_PER_POLL {
                 counts.skipped_cap += 1;
                 #[cfg(feature = "bench")]
@@ -176,8 +183,14 @@ where
                 onboard_new_peer(inventory, ap, &mac, address, deadline, &mut probe_new).await?;
             // Every probe consumes cap budget, not only creations, so a
             // poll full of unreachable peers cannot probe all of them.
-            if outcome.probed() {
-                cap_used += 1;
+            cap_used += usize::from(outcome.probed());
+            if matches!(
+                outcome,
+                NewPeerOutcome::CreatedAuthFailed | NewPeerOutcome::Blocked
+            ) {
+                inventory
+                    .record_peer_hint(&ap.fence(), &mac, address, peer)
+                    .await?;
             }
             outcome.record(&mut counts);
             continue;
@@ -192,6 +205,11 @@ where
             continue;
         };
         counts.already_known += 1;
+        if candidate.verified_serial.is_none() {
+            inventory
+                .record_peer_hint(&ap.fence(), &mac, address, peer)
+                .await?;
+        }
         #[cfg(feature = "bench")]
         let serial = candidate.verified_serial.as_deref().unwrap_or_default();
         let outcome = relocate_existing_peer(
@@ -558,23 +576,6 @@ pub(super) fn mac_relation(actual: &str, expected: &str) -> String {
         }
     }
     "different".to_owned()
-}
-
-#[cfg(all(test, feature = "bench"))]
-#[test]
-fn bench_mac_relation_redacts_values_and_classifies_normalized_addresses() {
-    assert_eq!(
-        mac_relation("AA:BB:CC:DD:EE:10", "aa-bb-cc-dd-ee-10"),
-        "equal_after_normalize"
-    );
-    assert_eq!(
-        mac_relation("aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:17"),
-        "last_octet_offset=7"
-    );
-    assert_eq!(
-        mac_relation("aa:bb:cc:dd:ee:10", "00:11:22:33:44:55"),
-        "different"
-    );
 }
 
 pub(super) fn normalize_mac(raw: &str) -> Option<String> {

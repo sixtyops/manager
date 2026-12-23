@@ -31,6 +31,7 @@ pub(crate) fn router(inventory: Inventory) -> Router {
             "/api/devices/{id}",
             axum::routing::put(edit_device).delete(delete_device),
         )
+        .route("/api/devices/{id}/retry-poll", post(retry_poll))
         .route(
             "/api/devices/{id}/sync-site-from-snmp",
             post(sync_site_from_snmp),
@@ -159,6 +160,15 @@ async fn edit_device(
     Ok(Json(json!({ "success": true })))
 }
 
+async fn retry_poll(
+    State(inventory): State<Inventory>,
+    Extension(actor): Extension<InventoryActor>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, InventoryError> {
+    inventory.change(&actor, Change::RetryPoll(id)).await?;
+    Ok(Json(json!({ "status": "scheduled", "device_id": id })))
+}
+
 async fn delete_site(
     State(inventory): State<Inventory>,
     Extension(actor): Extension<InventoryActor>,
@@ -209,9 +219,13 @@ impl IntoResponse for InventoryError {
         }
         let status = match self {
             Self::Input => StatusCode::BAD_REQUEST,
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::AdminRequired => StatusCode::FORBIDDEN,
             Self::Missing => StatusCode::NOT_FOUND,
-            Self::Conflict | Self::Secret(StoreError::Unverified) => StatusCode::CONFLICT,
+            Self::RetryCooldown => StatusCode::TOO_MANY_REQUESTS,
+            Self::PendingFingerprint
+            | Self::NoPollError
+            | Self::Conflict
+            | Self::Secret(StoreError::Unverified) => StatusCode::CONFLICT,
             Self::Database(_) | Self::Secret(_) | Self::Audit(_) => {
                 tracing::error!("inventory.unavailable");
                 StatusCode::SERVICE_UNAVAILABLE

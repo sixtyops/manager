@@ -83,6 +83,17 @@ pub struct AssociatedPeer {
     pub mac: String,
     pub ipv4: Option<String>,
     pub model: Option<String>,
+    pub firmware: Option<String>,
+    pub system_name: Option<String>,
+}
+
+/// AP-reported text is for display only. Drop invalid fields independently.
+pub(crate) fn peer_text(raw: &str) -> Option<&str> {
+    let text = raw.trim();
+    (!text.is_empty()
+        && text.chars().take(256).count() <= 255
+        && !text.chars().any(char::is_control))
+    .then_some(text)
 }
 
 pub struct Target<'a> {

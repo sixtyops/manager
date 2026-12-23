@@ -12,12 +12,13 @@ or override a denial.
    delivery order, this SOP, the issue or epic, applicable procedures and named skills.
    Finish fixes first. Keep website work parked while system work needs attention,
    even if a website PR passes review.
-2. Check for an existing claim. If unclaimed, use the hub's
-   `scripts/claim-issue.sh` for an issue or `scripts/lib/stream_dispatch.py take`
-   for an epic. Never claim twice. Stop on a refusal or conflicting claim.
-   Read back the claim. Confirm `agent:in-progress` on a claimed issue and
-   verify that pickup can no longer select it.
-   The pickup loop is the only scheduler. Do not add heartbeats or schedules.
+2. List live collaborators with the hub's
+   `scripts/epic-collaborators.sh sixtyops/manager#<epic>`. Read the epic body
+   and agree the split with `paseo send`. Claim one unclaimed sub-issue: add
+   `- <agent short id> | #<sub-issue> | <files or area>` under `## Collaborators`
+   in the epic body. Edit only your own lines. Never claim twice. Stop on a
+   conflicting claim. Read back the claim.
+   `agentd` is the only PR scheduler. Do not add heartbeats or schedules.
 3. Check live jobs, `paseo permit ls`, queue pages, locks, budgets, cooldowns
    and review rounds. Limit permits to authorized actions and verify results. An idle daemon can have an active job. Check open PR
    file lists, worktrees, retained diffs and writers. Preserve parked and
@@ -42,9 +43,9 @@ with the missing prerequisite. Never mark the epic ready.
 
 Investigate, design, implement, test and publish your own change. Fix review
 findings yourself. Do not assign subtasks. Before parallel work, record the
-agreed inputs, outputs, file ownership and one boundary test on the issue.
-Each peer claims a separate outcome with its own issue, worktree and PR.
-Neither peer directs the other. Use one peer if files overlap or the interface
+file boundaries and one boundary test in the epic.
+Each collaborator claims a separate sub-issue with its own worktree and PR.
+Nobody directs anyone. Use one collaborator if files overlap or the interface
 is unclear. Serialize changes to the same rollout core module.
 
 Use existing architecture first. Deliver a working vertical slice or retire
@@ -53,7 +54,7 @@ boundaries and design notes. Keep the SvelteKit console and physical YubiKey
 arming for fleet writes. Verify claims and apply the
 [writing rules](../AGENTS.md#writing-and-style) before publication.
 
-For a human action, send a Signal request through `ask-operator`. Include a
+For a human action, send a Signal request with the hub's `scripts/ask-operator.sh`. Include a
 recommendation for unresolved intent or a major product or safety decision.
 Check private access records before reporting missing access. Record a denied
 write or missing bench proof and apply [stop rules](../AGENTS.md#stop-and-label-agentneeds-human-if).
@@ -138,13 +139,7 @@ Set the issue number in the command to the issue that holds the pending receipt.
 ```
 
 Expect: the latest `loop-codebot` comment identifies the pending receipt task.
-From the agentic-processes hub checkout, inspect the pending owner event:
-
-```bash
-python3 scripts/lib/stream_dispatch.py pending sixtyops/manager#1068
-```
-
-Use the event ID to find its receipt comment on the epic by the
+Find its receipt comment on the epic by the
 `<!-- stream-event:<event ID> -->` marker. Match the event target and source to
 the pending receipt. Confirm that the comment records both the owner claim and
 stream trust checks as passed. Follow the [local event inbox procedure](https://github.com/isolson/agentic-processes/blob/master/docs/sections/agent-wake/local-event-inbox.md#local-event-inbox).

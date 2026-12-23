@@ -190,6 +190,8 @@ impl Link {
             mac: self.mac()?,
             ipv4,
             model: None,
+            firmware: None,
+            system_name: None,
         })
     }
 
