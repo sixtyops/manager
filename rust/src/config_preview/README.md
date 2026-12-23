@@ -86,8 +86,10 @@ returns HTTP 409. An approval can create one job for targets in one site.
 Manager stores the approved revision with the job in a versioned envelope.
 It records the audit in the same transaction. A restore clears approvals.
 An unsupported envelope version cannot pass dispatch revalidation. The
-TNA-303L-65 at firmware `1.15.1-rev-8541` has a Safe profile for NTP, remote
-syslog, and SNMP. Other target tuples remain Unknown.
+shipped production capability evidence table is currently empty
+(`rust/src/standards/capability/mod.rs`), so real targets stay `Unknown` until
+bench-verified apply evidence is wired. Unit tests use fixture profiles
+(including `TNA-303L-65` for NTP, remote syslog, and SNMP).
 
 Before each dispatch, the executor recomputes the plan under the permit
 transaction. A missing approval or a changed revision holds the job. A closed

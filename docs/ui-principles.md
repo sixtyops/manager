@@ -31,7 +31,6 @@ when detection fails. Preserve the saved zone when the operator travels.
 
 ## Approved Overview design
 
-Use these criteria to review [#1525](https://github.com/sixtyops/manager/pull/1525).
 Check the installed build before describing the forecast or AM/PM labels
 as available.
 

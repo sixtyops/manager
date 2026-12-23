@@ -93,7 +93,7 @@ before retry. Use cancel-safe selects and supervise tasks through shutdown.
 Deny unsafe code unless design review approves a local exception with a
 `SAFETY:` comment.
 
-Once the workspace exists, run the opinionated linter and Cargo checks from the repo root and `rust/`. CI must pass `python3 scripts/lint_manager.py`, rustfmt `--check`, Clippy `-D warnings` with pedantic and panic/todo bans, `cargo deny`, `cargo test`, and the repository's `acceptance/` suite. Use the commands in the Rust standards.
+Run the opinionated linter and Cargo checks from the repo root and `rust/`. CI must pass `python3 scripts/lint_manager.py`, rustfmt `--check`, Clippy `-D warnings` with pedantic and panic/todo bans, `cargo deny`, `cargo test`, and the repository's `acceptance/` suite. Use the commands in the Rust standards.
 
 ## Release workflow
 
@@ -227,7 +227,7 @@ Do not use the operator's personal name in replies, code, comments, docs, commit
 messages, or PR text. Use "the operator" for the role. Functional account links
 and legal attribution may retain required identifiers.
 In operator-facing messages and GitHub text, call the installs "treehouse prod
-sixtyops manager" and "sixtyops manager dev" (Isaac, 2026-11-20).
+sixtyops manager" and "sixtyops manager dev" (operator decision, 2026-11-20).
 Write each issue or PR reference as a Markdown link with `#NNN` as its text.
 
 ## UI work and skills

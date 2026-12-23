@@ -29,13 +29,12 @@ Check [the registry](../rust/src/devices/registry.rs) in the build under test fo
 
 | Vendor | Family | Models in this revision | Roles | Transport | Stage 1 (Poll / Backup / SNMP) | Stage 2 (Config Write) | Stage 3 (Firmware) | Spec Sheet |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `tachyon` | `tachyon` | `TNA-301`, `TNA-303X`, `TNA-303L-65` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`) | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`) | [tachyon.md](vendors/tachyon.md) |
-| `cambium` | `epmp-ac`, `epmp-ax` | `ePMP AC`, `ePMP AX` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [cambium.md](vendors/cambium.md) |
-| `ubiquiti` | `wave` | `Wave-Nano`, `Wave-AP`, `Wave-AP-Micro` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [ubiquiti.md](vendors/ubiquiti.md) |
+| `tachyon` | `tachyon`, `tna-305`, `tns-100` | `TNA-301`, `TNA-303X`, `TNA-303L-65`; preliminary read-only `TNA-303L-65-LIB`, `TNA-305A`, `TNA-305X`; switch `TNS-100` | AP, CPE (`TNA-*`); Switch (`TNS-100`) | Pinned TLS | Poll, backup, SNMP, peers (radios); poll, backup, SNMP (`TNS-100`) | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`); held (`false`) for others | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`); held (`false`) for others | [tachyon.md](vendors/tachyon.md) |
+| `cambium` | `epmp-ac`, `epmp-ax` | `ePMP AC`, `ePMP AX` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Proven (`ePMP AC`); held (`false`) for `ePMP AX` | [cambium.md](vendors/cambium.md) |
+| `ubiquiti` | `wave` | `Wave-AP-Micro`, `Wave-Nano`, `Wave-AP` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Proven (`Wave-AP-Micro`); held (`false`) for `Wave-Nano`, `Wave-AP` | [ubiquiti.md](vendors/ubiquiti.md) |
 | `mikrotik` | `routeros` | `CHR`, `E60iUGS` (hEX S) | Router | Pinned SSH, legacy REST for CHR only | Poll only (`supports_backup: false`, `supports_snmp_location: false`) | Held (`false`) | Held (`false`) | [mikrotik.md](vendors/mikrotik.md) |
 
 In-flight structural refactors to coordinate with before adding a new vendor:
-- `#1508` / `#1510`: generate poll SQL from `ModelSpec.roles` and store roles in `device_roles` instead of a SQLite `CHECK` list.
 - [#1509](https://github.com/sixtyops/manager/pull/1509) removes the remaining MikroTik REST path.
 
 ## 2. Integration Touchpoint Matrix
@@ -49,7 +48,7 @@ Use this table instead of grepping the repository. Every stage lists the exact f
 | `rust/src/devices/registry.rs` | Add lowercase vendor to `SUPPORTED_VENDORS` and each model to `SUPPORTED_MODELS`. Keep `supports_config_write: false` and `supports_firmware: false`. Update registry unit tests. | `lint_vendors.py`, `cargo test --lib devices::` |
 | `rust/src/devices/<vendor>/` | Implement `poll(...) -> Result<ReadOutcome, ReadError>` using `crate::read_contract::tls` or `crate::read_contract::ssh`. | `lint_vendors.py` (`[vendor-dir-layout]`, `[vendor-tls-bypass]`, `[vendor-custom-contract]`) |
 | `rust/src/lib.rs` | Mount the module (`#[path = "devices/<vendor>/mod.rs"] pub(crate) mod <vendor>;`). | `cargo test` |
-| `rust/src/queue/poll.rs` | Add the vendor/model clause to `tachyon_poll_sql!` (on `main`; after `#1508`, poll SQL generates from `SUPPORTED_MODELS`). | `lint_vendors.py` (`[vendor-poll-sql]`) |
+| `rust/src/queue/poll.rs` | Poll SQL (`poll_sql()`) generates automatically from `SUPPORTED_MODELS` and `ModelSpec.roles`; verify with registry conformance tests. | `lint_vendors.py` (`[vendor-poll-sql]`), `cargo test --lib devices::` |
 | `rust/src/polling/vendors.rs` | Add the unauthenticated probe in `identify()` (if HTTPS) or transport dispatch in `on_transport()`, plus the known-vendor arm in `read()`. | `lint_vendors.py` (`[vendor-polling]`) |
 | `web/src/lib/api.js` | Add display name to `VENDOR_LABEL`. Never add vendor fields to the Add Radio form. | `lint_vendors.py` (`[vendor-ui-label]`), `lint_ui.py` |
 | `docs/vendors/<vendor>.md` | Fill out [docs/vendors/_template.md](vendors/_template.md) with captured endpoints and quirks. | Review gate |

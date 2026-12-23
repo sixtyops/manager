@@ -24,7 +24,7 @@ description: How to add a model or brand-new vendor (Tachyon, Cambium ePMP, Ubiq
 ## The Registry Contract
 
 - `SUPPORTED_VENDORS` lists each vendor key once, lowercase: `tachyon`, `cambium`, `ubiquiti`, `mikrotik`.
-- `SUPPORTED_MODELS` lists each `(vendor, model)` pair once with its proven roles (`supports_ap`, `supports_cpe`, `supports_router` — migrating to `ModelSpec.roles` in `#1508`) and capabilities (`supports_backup`, `supports_snmp_location`, `supports_config_write`, `supports_firmware`).
+- `SUPPORTED_MODELS` lists each `(vendor, model)` pair once with its proven roles (`roles: &'static [Role]`) and capabilities (`supports_backup`, `supports_snmp_location`, `supports_config_write`, `supports_firmware`, `supports_password_rotation`).
 - Capability flags are claims of bench proof, not intentions. Set a flag only after the proof named below exists for that exact model. Partial-capability vendors (such as poll-only routers with `supports_backup: false` and `supports_snmp_location: false`) stay out of backup queries, scrubbers, and radio onboarding.
 - Model and vendor matching is case-insensitive (`eq_ignore_ascii_case`) everywhere. Keep the canonical casing from the device in the registry (for example `ePMP 4600`, `Wave-AP-Micro`, `CHR`).
 
@@ -36,7 +36,7 @@ Ship one new model on an existing vendor in a single PR:
 2. **Register the model.** Add one `ModelSpec` entry to `SUPPORTED_MODELS` in `rust/src/devices/registry.rs`. Set `supports_backup` and `supports_snmp_location` only when the existing vendor paths already read them from the new model's export; verify per step 5. Leave `supports_config_write` and `supports_firmware` `false` unless bench proof already exists for this exact model.
 3. **Parse identity in the reader.** Update SKU/model parsing in `rust/src/devices/<vendor>/read.rs` (for example the Cambium SKU map) so the new model resolves to the canonical registry name and the correct role. Unknown SKUs must keep failing closed with `IdentityMismatch`, never guess.
 4. **Keep unproven capabilities fail-closed.** Until live dev-hardware bench proof exists, the model stays `Unknown` / held for config writes and firmware: no entry in the standards capability profiles (`rust/src/standards/capability/`), no write-gate allowance, no firmware driver path. Bench proof means a write or upgrade on the real model followed by two read-backs that confirm the exact state. Record the proof result; only then flip the registry flag in the same or a follow-up PR.
-5. **Wire the poll SQL.** The same PR must add the model to the vendor `IN (...)` list in `rust/src/queue/poll.rs::tachyon_poll_sql!`. `scripts/lint_vendors.py` and the registry conformance tests fail until registry and SQL agree in both directions.
+5. **Verify the poll SQL.** `rust/src/queue/poll.rs::poll_sql` generates eligibility SQL directly from `SUPPORTED_MODELS` and `ModelSpec.roles`. Run `scripts/lint_vendors.py` and the registry conformance tests to verify agreement in both directions.
 6. **Prove with the gate.** Run the mandatory verification checklist below. A Track A PR is done only when the registry tests, `lint_vendors.py`, and `lint_manager.py --all` all pass and the fixture tests cover the new model's identity and role.
 
 ## Track B — Adding a Brand-New Vendor (3 Safe Stages)
@@ -100,7 +100,7 @@ Run all of these before requesting review. Deterministic gates own pass/fail —
 
 ### Don't
 
-- Don't copy a model list into a second file. The only allowed duplicates are the poll SQL `IN (...)` lists (removed in `#1508`) and the standards capability profiles.
+- Don't copy a model list into a second file. The only allowed duplicates are the standards capability profiles (`rust/src/standards/capability/`).
 - Don't build a custom `reqwest::Client::builder`, `ServerCertVerifier`, or `danger_accept_invalid_*` inside `rust/src/devices/` — reuse `read_contract::tls` or `read_contract::ssh`.
 - Don't introduce new vendor-specific `*ReadOutcome`, `*ReadError`, or `*PollError` enums — return `Result<ReadOutcome, ReadError>` directly.
 - Don't put SQLite queries or arming checks inside `rust/src/devices/`, and don't split one vendor across two top-level directories under `rust/src/devices/`.

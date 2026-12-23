@@ -18,7 +18,7 @@ neither header matches. The HTTP listener address is the default origin.
 | Action | HTTP call | Request and result |
 | --- | --- | --- |
 | Open setup | `GET /setup` | Returns the setup form or `302 /login` after setup. |
-| Set the admin password | `POST /setup` | Send `new_password` and `confirm_password` as form fields or JSON. Returns `303 /login`. If setup is complete, forms receive `302 /login` and JSON receives `409`. |
+| Create the first admin | `POST /setup` | Send a named human `username`, `new_password`, and `confirm_password` as form fields or JSON. Returns `303 /login`. If setup is complete, forms receive `302 /login` and JSON receives `409`. |
 | Open sign-in | `GET /login` | Returns the sign-in form or `302 /setup` before setup. |
 | Sign in | `POST /login` | Send `username` and `password` as form fields or JSON. Returns `303 /` with the `session_id` cookie, or `401` for bad credentials. |
 | Sign out | `POST /logout` | Send the session cookie. Manager revokes it, clears it, and returns `303 /login`. You can repeat this call. |
@@ -26,7 +26,12 @@ neither header matches. The HTTP listener address is the default origin.
 | List users | `GET /api/users` | Admin only. Returns `users` with each user's `id`, `username`, `role`, and `enabled` fields. Returns `oidc_admin_group_configured: false` for local authentication. |
 | Create a user | `POST /api/users` | Admin only. Send `username`, `password`, and `role` as JSON. Returns `id`, `username`, and `role`, or `409` for a duplicate username. |
 
-The first username is `admin`. In 2.0.0, passwords require at least 12
+Production setup requires a named human username. Generic usernames (`admin`,
+`administrator`, `root`, `operator`, `user`, `guest`, `service`, `agent`, `bot`,
+`system`, `test`) are rejected by default unless `MANAGER_ALLOW_GENERIC_ADMIN_SETUP=1`
+is set for local development or test harnesses (when set, omitting `username`
+defaults to `admin`). `dev-bench` is also reserved unless
+`MANAGER_ALLOW_DEV_BENCH_KEY` is enabled. In 2.0.0, passwords require at least 12
 characters and allow up to 1024 bytes. A username uses 1 to 64 ASCII letters, digits, dots,
 underscores, or hyphens. Usernames are case-insensitive. Roles are `admin`,
 `operator`, and `viewer`. A protected call returns `401` without a valid

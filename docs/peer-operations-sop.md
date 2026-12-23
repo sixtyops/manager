@@ -291,10 +291,10 @@ another credential, route, permission change or tag operation.
 ## Current local tooling and portable discovery
 
 Read the scripts and help first. Status commands do not authorize a run.
-On this host, the adapter clone is
-`/Users/serveradmin/repos/sixtyops-manager`; its trusted configuration is
-`dev-host/config/sixtyops-manager-loop.env`. State is
-`/Users/serveradmin/.local/state/agent-review-loop/sixtyops-manager`, including
+On an authorized host, the adapter clone lives at
+`~/repos/sixtyops-manager`; its trusted configuration is
+`dev-host/config/sixtyops-manager-loop.env`. State lives under
+`~/.local/state/agent-review-loop/sixtyops-manager`, including
 `lead-status.md`, `state.json`, `pickup/state.json`, `codex-review/state.json`,
 and `lock`, `pickup/lock`, `codex-review/lock` when present. Read effective
 configuration and each loop status; do not dump credential files or environments.
@@ -347,7 +347,7 @@ headRefOid,files,labels,mergeable,mergeStateStatus`; use `gh pr checks` and
 paginated thread reads. Do not interpret an incomplete list as an empty queue.
 
 The three adapter wrappers call scripts in
-`/Users/serveradmin/repos/personal-processes/scripts`. Follow the shared
+`~/repos/personal-processes/scripts`. Follow the shared
 [evidence gates SOP](https://github.com/isolson/personal-processes/blob/master/docs/loop-evidence-gates.md)
 and [sign-off procedure](https://github.com/isolson/personal-processes/blob/master/docs/signoff-automation.md).
 The supported packet preview is `bash "$hub/scripts/agent-signoff.sh" --config

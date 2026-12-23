@@ -17,9 +17,10 @@ approve `tna-30x-1.15.1-r55177.bin` for vendor `tachyon`, model `TNA-301`,
 running version `1.12.3.55002`, and target version `1.15.1.55177`.
 The filename must match the model's image family and target version.
 The digest identifies the exact bytes. Approval applies to one model and
-one version pair. The current evidence covers TNA-301, TNA-302 and TNA-303X
-with the `tna-30x-` image family, and TNA-303L and TNA-303L-65 with the
-`tna-303l-` image family. Other vendors and models remain ineligible.
+one version pair. Check `rust/src/devices/registry.rs` (`supports_firmware`)
+for the current lab-verified allowlist (`TNA-301`, `TNA-303X`, `TNA-303L-65`,
+`ePMP AC`, and `Wave-AP-Micro`). Other models remain ineligible until bench
+proof is recorded.
 
 Eligibility checks the supplied facts and local artifact. A future firmware
 job must read the device's identity and running version again before it

@@ -27,7 +27,7 @@ Set these variables in the MCP client configuration, not in tool arguments:
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `MANAGER_URL` | Yes | Manager base URL, for example `https://manager.example.com` or `http://127.0.0.1:8080`. |
+| `MANAGER_URL` | Yes | Manager base URL, for example `https://manager.example.com` or `http://127.0.0.1:8000`. |
 | `MANAGER_SESSION_COOKIE` | No | Existing `session_id` cookie value or full session cookie header. |
 | `MANAGER_USERNAME` and `MANAGER_PASSWORD` | No | Named human account. The server signs in at `POST /login`, reuses the session, and signs in once more to retry once if Manager returns `401 Unauthorized` for an expired session cookie. |
 
