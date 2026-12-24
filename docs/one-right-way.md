@@ -1,11 +1,9 @@
 # One right way to keep a Tachyon fleet current
 
-> **Status:** Legacy v1 safety contract (2026-09-30). [Manager North Star v3](north-star.md) supersedes the Tachyon-only scope for Manager 2.0 multi-vendor work, and [scheduled rollout logic](rollout-logic.md) documents current Rust 2.0 queue behavior. The bottom gaps table preserves historical v1 Python backlog context.
-
 **Key points:** Manager owns update safety. The operator chooses when and how
 fast. "Keep my fleet current" is the primary action. The queue behavior shipped in [PR #715](https://github.com/sixtyops/manager/pull/715) and follow-up PRs. The operator set this direction on 2026-09-30.
 
-**Detail:** Manager is a standalone product (Tachyon-only in v1; multi-vendor in [North Star v3](north-star.md)). Use Manager's
+**Detail:** Manager is a standalone product for Tachyon networks. Use Manager's
 data and the device APIs it calls for every design and safety check. Do not
 require an outside system.
 
@@ -81,11 +79,11 @@ Keep the Treehouse production fleet out of scope.
 Each [collaborator](../AGENTS.md#octopus-collaborators) claims one sub-issue and does the work,
 including review fixes and delivery checks. `agentd` is the only PR scheduler.
 
-## Gaps, in priority order (historical v1 record)
+## Gaps, in priority order
 
 **Key points:** Close outage risks before adding convenience. Keep each change small.
 
-**Detail:** This table records the original v1 Python (`app.py`, `tachyon.py`, `poller.py`) gap ranking from 2026-09-30. Manager 2.0 replaced those Python modules with the Rust service in `rust/src/`; see [North Star v3](north-star.md#delivery-order-vertical-slices) for current Manager 2.0 delivery slices.
+**Detail:** The Python v1 files referenced below (`app.py`, `tachyon.py`, `poller.py`) are no longer in the repository; the current service lives under `rust/src/`.
 
 | Rank | Gap and user impact | Code or plan to reuse |
 |---|---|---|

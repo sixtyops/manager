@@ -23,7 +23,7 @@ Manager loads defaults, optional TOML (`MANAGER_CONFIG`), and `MANAGER_*` enviro
 | `MANAGER_AUDIT_SYSLOG_ADDR` | unset | Off-box RFC 5424 audit syslog target (`host:port`). Required at startup when `MANAGER_FIRMWARE_WORKER_ENABLED=true`. |
 | `MANAGER_CONFIG_WORKER_ENABLED` | `false` | Enable the configuration worker. |
 
-On first run at `/setup`, create a **named human administrator** account. Do not set `MANAGER_ALLOW_GENERIC_ADMIN_SETUP=1` in production; Manager rejects generic names (`admin`, `root`, `operator`, etc.) by default.
+First-run setup at `/setup` requires a named human username; Manager rejects generic names (`admin`, `root`, `operator`, etc.) unless `MANAGER_ALLOW_GENERIC_ADMIN_SETUP=1` is set (`rust/src/auth/mod.rs`).
 
 ## Required controls for internet-facing HTTPS
 
