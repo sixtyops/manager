@@ -51,12 +51,12 @@ pub(super) fn compatible_with_downgrade(
     if input.vendor != "tachyon" {
         return native_compatible(input, filename, allow_downgrade);
     }
-    let (expected_prefix, switch) = match (input.vendor.as_str(), input.model.as_str()) {
-        ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => ("tna-30x-", false),
+    let (expected_prefix, switch) = match input.model.as_str() {
+        "TNA-301" | "TNA-302" | "TNA-303X" => ("tna-30x-", false),
         // Preliminary models (TNA-303L-65-LIB, TNA-305A/X) stay unmapped until bench proof.
-        ("tachyon", "TNA-303L" | "TNA-303L-65") => ("tna-303l-", false),
+        "TNA-303L" | "TNA-303L-65" => ("tna-303l-", false),
         // Vendor form: tns-<release>-r<build>-<date>-tns-100-squashfs-sysupgrade.bin
-        ("tachyon", crate::devices::registry::TNS_100) => ("tns-", true),
+        crate::devices::registry::TNS_100 => ("tns-", true),
         _ => return false,
     };
     let (Some(running), Some(target)) = (

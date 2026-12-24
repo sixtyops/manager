@@ -22,6 +22,7 @@ use std::{
 use futures_util::future::join_all;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
+use crate::devices::registry::Vendor;
 use crate::read_contract::{
     ExpectedIdentity, Fingerprint, PortSample, ReadError, ReadOutcome, Role,
 };
@@ -88,23 +89,15 @@ impl Failure {
     }
 }
 
-/// The vendor reader for port link and counters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Provider {
-    Tachyon,
-}
-
-fn provider(vendor: &str, role: Role) -> Option<Provider> {
-    match (vendor, role) {
-        ("tachyon", Role::Switch) => Some(Provider::Tachyon),
-        _ => None,
-    }
+/// Manager can read port link and counters for this vendor and role.
+pub(super) fn has_provider(vendor: &str, role: Role) -> bool {
+    Vendor::parse(vendor).is_some_and(|vendor| vendor.has_port_telemetry(role))
 }
 
 /// A switch always needs the checks and fails closed without a provider. A
 /// router needs them when its hardware has a port telemetry provider.
 pub(super) fn applies(vendor: &str, role: Role) -> bool {
-    role == Role::Switch || (role == Role::Router && provider(vendor, role).is_some())
+    role == Role::Switch || (role == Role::Router && has_provider(vendor, role))
 }
 
 /// One same-site device frozen before the write.
@@ -334,25 +327,23 @@ where
 
 impl Dispatch {
     async fn read_ports_before_write(&self) -> Result<Ports, ReadError> {
-        match provider(&self.context.vendor, self.context.expected.role) {
-            Some(Provider::Tachyon) => {
-                let (session, _) = self.context.connect_with_timeout(READ_TIMEOUT).await?;
-                session.port_telemetry().await
-            }
-            None => Err(ReadError::IdentityMismatch),
+        if !has_provider(&self.context.vendor, self.context.expected.role) {
+            return Err(ReadError::IdentityMismatch);
         }
+        let (session, _) = self.context.connect_with_timeout(READ_TIMEOUT).await?;
+        session.port_telemetry().await
     }
 
     async fn read_ports_after_flash(&self, attempt: &Attempt) -> Result<Ports, ReadError> {
-        match provider(&self.context.vendor, self.context.expected.role) {
-            Some(Provider::Tachyon) => tokio::time::timeout(READ_TIMEOUT, async {
-                let (session, _, _) = self.connect_after_flash(attempt).await?;
-                session.port_telemetry().await
-            })
-            .await
-            .map_err(|_| ReadError::Deadline)?,
-            None => Err(ReadError::IdentityMismatch),
+        if !has_provider(&self.context.vendor, self.context.expected.role) {
+            return Err(ReadError::IdentityMismatch);
         }
+        tokio::time::timeout(READ_TIMEOUT, async {
+            let (session, _, _) = self.connect_after_flash(attempt).await?;
+            session.port_telemetry().await
+        })
+        .await
+        .map_err(|_| ReadError::Deadline)?
     }
 
     /// Capture the pre-write baseline when the role needs health checks.
@@ -549,8 +540,8 @@ mod tests {
         assert!(!applies("mikrotik", Role::Router));
         assert!(!applies("tachyon", Role::Ap));
         assert!(!applies("tachyon", Role::Cpe));
-        assert_eq!(provider("tachyon", Role::Switch), Some(Provider::Tachyon));
-        assert_eq!(provider("cambium", Role::Switch), None);
+        assert!(has_provider("tachyon", Role::Switch));
+        assert!(!has_provider("cambium", Role::Switch));
     }
 
     #[tokio::test]

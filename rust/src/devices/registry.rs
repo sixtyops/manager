@@ -105,6 +105,12 @@ impl Vendor {
     pub fn as_str(&self) -> &'static str {
         VENDORS[*self as usize].id
     }
+
+    /// The vendor has a proven reader for port link and traffic counters in
+    /// this role. Post-update health checks need it.
+    pub(crate) fn has_port_telemetry(self, role: Role) -> bool {
+        matches!((self, role), (Self::Tachyon, Role::Switch))
+    }
 }
 
 /// Extract a standard field from a stored config. Unproven shapes stay unknown.

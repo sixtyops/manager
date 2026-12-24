@@ -143,12 +143,13 @@ pub(super) async fn device_context(
     })
 }
 
+/// A switch dispatches only when its post-update health checks can run.
 fn dispatch_role(vendor: &str, role: &str, guest: bool) -> Option<Role> {
     match role {
         "router" if guest => Some(Role::Router),
         "ap" => Some(Role::Ap),
         "cpe" => Some(Role::Cpe),
-        "switch" if vendor == "tachyon" => Some(Role::Switch),
+        "switch" if super::health::has_provider(vendor, Role::Switch) => Some(Role::Switch),
         _ => None,
     }
 }
