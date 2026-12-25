@@ -322,7 +322,8 @@ mod tests {
     fn production_model_proof_is_specific_to_the_vendor_and_model() {
         assert!(model_proven("ubiquiti", "Wave-AP-Micro"));
         assert!(model_proven("cambium", "ePMP AC"));
-        assert!(!model_proven("ubiquiti", "Wave-Nano"));
+        assert!(model_proven("ubiquiti", "Wave-Nano"));
+        assert!(!model_proven("ubiquiti", "Wave-AP"));
         assert!(!model_proven("cambium", "ePMP AX"));
         assert!(!model_proven("cambium", "Wave-AP-Micro"));
         assert!(!model_proven("ubiquiti", "unknown"));
@@ -346,6 +347,9 @@ mod tests {
     fn native_protocol_selection_uses_runtime_versions_and_known_models() {
         for (vendor, model, running, target, bench_allowed, prod_allowed) in [
             ("ubiquiti", "Wave-AP-Micro", "4.1.0", "4.1.2", true, true),
+            ("ubiquiti", "Wave-Nano", "4.1.1", "4.1.2", true, true),
+            ("ubiquiti", "Wave-Nano", "4.1.2", "4.1.3", true, true),
+            ("ubiquiti", "Wave-AP", "4.1.2", "4.1.3", true, false),
             ("cambium", "ePMP AC", "4.6.2STA", "4.8.0", true, true),
             ("cambium", "ePMP AX", "5.12.0", "5.13.0-RC28", true, false),
             ("cambium", "unknown", "4.8.0", "5.7.2", false, false),
