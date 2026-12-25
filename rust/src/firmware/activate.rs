@@ -58,6 +58,13 @@ pub(super) enum RunningVersion {
     Unreadable,
 }
 
+/// A failed post-update health check: the hold outcome and its audit detail.
+#[derive(Debug)]
+pub(super) struct HealthHold {
+    pub outcome: &'static str,
+    pub detail: serde_json::Value,
+}
+
 /// The B5c executor contract for activation, reboot and fresh verify.
 /// Every dispatch method may only be called after the engine committed the
 /// matching intent transition. `read_running_version_fresh` must perform a
@@ -72,6 +79,9 @@ pub(super) trait ActivateDispatch {
         &self,
         attempt: &Attempt,
     ) -> Result<RunningVersion, ActivateError>;
+    /// Read-only health checks after the target version is verified. Roles
+    /// without checks return `Ok`.
+    async fn verify_health(&self, attempt: &Attempt) -> Result<(), HealthHold>;
 }
 
 /// The version from a read-back only when it is a fresh authenticated read of
@@ -211,6 +221,16 @@ pub(super) async fn activate_attempt<D: ActivateDispatch>(
     let observed_at = Timestamp::now();
     match verified_version(&running, attempt, observed_at) {
         Some(version) if version == attempt.target_version.as_str() => {
+            // The target version alone does not pass a role with health checks.
+            if let Err(health) = dispatch.verify_health(attempt).await {
+                tracing::warn!(
+                    attempt_id = attempt.id,
+                    device_id = attempt.device_id,
+                    outcome = health.outcome,
+                    "firmware post-update health failed"
+                );
+                return Err(hold_with_detail(db, attempt, health.outcome, &health.detail).await?);
+            }
             attempt
                 .transition(db, State::Succeeded, Some("verified"))
                 .await?;
@@ -257,6 +277,30 @@ async fn hold_version(
     Ok(ActivateError::Held)
 }
 
+/// Hold the attempt and record the audit detail in the same transaction.
+pub(super) async fn hold_with_detail(
+    db: &SqlitePool,
+    attempt: &mut Attempt,
+    outcome: &str,
+    detail: &serde_json::Value,
+) -> Result<ActivateError, AttemptError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
+         VALUES ('system','firmware-attempt-' || ?1,'firmware.attempt.' || ?2,?1,?3)",
+    )
+    .bind(attempt.id)
+    .bind(outcome)
+    .bind(detail.to_string())
+    .execute(&mut *tx)
+    .await?;
+    attempt
+        .transition(&mut *tx, State::Held, Some(outcome))
+        .await?;
+    tx.commit().await?;
+    Ok(ActivateError::Held)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +327,7 @@ mod tests {
         db: Mutex<Option<SqlitePool>>,
         dispatch_states: Mutex<Vec<String>>,
         refresh_observation: bool,
+        health: Mutex<Option<HealthHold>>,
     }
 
     impl Fake {
@@ -297,6 +342,7 @@ mod tests {
                 db: Mutex::new(None),
                 dispatch_states: Mutex::new(Vec::new()),
                 refresh_observation: false,
+                health: Mutex::new(None),
             }
         }
         fn with_versions(activations: Vec<DispatchReply>, versions: Vec<RunningVersion>) -> Self {
@@ -396,6 +442,14 @@ mod tests {
             }
             Ok(version)
         }
+        async fn verify_health(&self, _a: &Attempt) -> Result<(), HealthHold> {
+            tokio::task::yield_now().await;
+            self.health
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map_or(Ok(()), Err)
+        }
     }
 
     async fn setup(state: &str) -> (SqlitePool, Attempt) {
@@ -450,6 +504,30 @@ mod tests {
                 "read_running"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn target_version_with_failed_health_holds_with_audit() {
+        let (db, mut attempt) = setup("staged").await;
+        let mut fake = Fake::new(vec![DispatchReply::Accepted], running(TARGET));
+        fake.refresh_observation = true;
+        *fake.health.lock().unwrap() = Some(HealthHold {
+            outcome: "switch_traffic_failed",
+            detail: serde_json::json!({"idle_ports": ["eth1"]}),
+        });
+        let err = activate_attempt(&db, &mut attempt, Timestamp::now(), &fake).await;
+        assert!(matches!(err, Err(ActivateError::Held)));
+        assert_eq!(
+            state_and_outcome(&db).await,
+            (State::Held, Some("switch_traffic_failed".into()))
+        );
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action='firmware.attempt.switch_traffic_failed'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(detail, r#"{"idle_ports":["eth1"]}"#);
     }
 
     #[tokio::test]
