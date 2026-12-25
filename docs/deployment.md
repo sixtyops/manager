@@ -8,6 +8,23 @@ curl -fsSL https://raw.githubusercontent.com/sixtyops/manager/main/scripts/insta
 
 Manager listens on `127.0.0.1:8000`. Configure a host reverse proxy to terminate HTTPS and forward requests and WebSocket upgrades to that address. Set `MANAGER_PUBLIC_ORIGIN` to the public HTTPS origin.
 
+## Runtime configuration
+
+Manager loads defaults, optional TOML (`MANAGER_CONFIG`), and `MANAGER_*` environment overrides in that order (see `rust/src/config/mod.rs` and `docker-compose.yml`).
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MANAGER_PUBLIC_ORIGIN` | unset | Public HTTPS origin behind the reverse proxy (enables `Secure` session cookies and origin checks). |
+| `MANAGER_HOST` / `MANAGER_PORT` | `127.0.0.1` / `8000` | Loopback HTTP bind address. Non-loopback plain HTTP bind is rejected. |
+| `MANAGER_DB_PATH` / `MANAGER_KEY_DIR` | `data/manager.db` / `keys` | SQLite database path and separate private key directory (in Docker Compose: `/app/keys`). |
+| `MANAGER_CONFIG` | unset | Optional path to a Manager TOML configuration file. |
+| `MANAGER_ARMING_ATTESTATION_ROOTS_PEM` | unset | Path to a PEM file of trusted FIDO2 attestation root certificates for hardware-key arming. |
+| `MANAGER_FIRMWARE_WORKER_ENABLED` | `false` | Enable the scheduled firmware rollout worker. Requires a valid `MANAGER_AUDIT_SYSLOG_ADDR`. |
+| `MANAGER_AUDIT_SYSLOG_ADDR` | unset | Off-box RFC 5424 audit syslog target (`host:port`). Required at startup when `MANAGER_FIRMWARE_WORKER_ENABLED=true`. |
+| `MANAGER_CONFIG_WORKER_ENABLED` | `false` | Enable the configuration worker. |
+
+First-run setup at `/setup` requires a named human username; Manager rejects generic names (`admin`, `root`, `operator`, etc.) unless `MANAGER_ALLOW_GENERIC_ADMIN_SETUP=1` is set (`rust/src/auth/mod.rs`).
+
 ## Required controls for internet-facing HTTPS
 
 1. Keep the backend on loopback. For setup and sign-in, Manager accepts

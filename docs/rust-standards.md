@@ -12,7 +12,7 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
   This keeps startup separate from code that tests need to call.
 - Group code by responsibility. Put HTTP and templates, job execution, storage, and vendor I/O in separate modules.
   This gives each boundary one place to translate external types and errors.
-- Keep axum, MiniJinja, SQLx, and vendor protocol types in their respective adapters.
+- Keep axum, SQLx, and vendor protocol types in their respective adapters.
   Manager policy can then use its own types and run without a server, database, or device.
 - Use SQLx with SQLite first. Keep SQL and migrations in storage, with separate migration sets when PostgreSQL arrives.
   This keeps backend transaction details out of job policy.
@@ -119,7 +119,7 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
   The dependency graph must meet the policy in [rust/deny.toml](../rust/deny.toml).
 - Validate the first locked release graph on the static musl target. Inspect transitive features for the release feature set.
   Record the specific dependency and license before expanding the allowlist. Target and feature choices can change the graph.
-- Add these lints to `rust/Cargo.toml` when the workspace starts. Set `workspace = true` in each crate's `[lints]` table.
+- Keep these lints in `rust/Cargo.toml` and inherit `workspace = true` in each crate's `[lints]` table.
   This applies the service panic policy to local checks as well as CI.
 
   ```toml
@@ -129,7 +129,7 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
   panic = "deny"
   ```
 
-- Run the Cargo gates from `rust/` once the workspace exists. If features conflict, check each supported feature set separately.
+- Run the Cargo gates from `rust/`. If features conflict, check each supported feature set separately.
   Every shipped feature set must pass the checks.
 
   ```sh
@@ -160,14 +160,14 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
 - Use the same limits and measurements to test the path to 10,000 devices.
   Scaling decisions need workload evidence.
 
-## Names and documentation
-
 ## API-first
 
 - Map each UI action to one documented public API call. Make the UI use that call; do not add a UI-only path.
 - Provide a read-only validate/preview call for standards and custom templates. Return schema errors, capability gaps by vendor, model, and firmware, blast radius, and change class.
 - Route every API change, whether made by a user or agent, through the same write executor, safety layer, jobs, and audit as a UI change. Record the actor as the user or API token.
-- Keep any future MCP server as a thin layer over this API with no independent logic.
+- Keep any MCP server as a thin layer over this API with no independent logic.
+
+## Names and documentation
 
 - Use standard Rust casing. Name modules and types for their domain role and functions for their action.
   The name must tell readers where behavior belongs and what a call does.

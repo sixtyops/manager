@@ -6,7 +6,7 @@
 - **Family:** `wave`
 - **Supported roles:** AP (`Wave-AP`, `Wave-AP-Micro`), CPE (`Wave-Nano`)
 - **Transport:** Pinned TLS (443)
-- **Shipped stages:** Stage 1 (shipped), Stage 2 (held), Stage 3 (held; `devices/wave/firmware.rs` is legacy split)
+- **Shipped stages:** Stage 1 (shipped), Stage 2 (held), Stage 3 (lab-verified and shipped for `Wave-AP-Micro`; held for `Wave-Nano` and `Wave-AP`; `devices/wave/firmware.rs` is legacy split)
 
 ## Discovery and Authentication
 
@@ -36,8 +36,7 @@
 
 ## Firmware Rollout (Stage 3)
 
-Manager keeps `supports_firmware: false`. These lab observations do not
-authorize rollout.
+In [the registry](../../rust/src/devices/registry.rs), `Wave-AP-Micro` sets `supports_firmware: true` (lab-verified), while `Wave-Nano` and `Wave-AP` keep `supports_firmware: false`. Each firmware release still requires operator approval and hardware-key arming. These lab observations do not by themselves authorize a fleet rollout.
 
 ### Wave AP Micro stepping stones
 
