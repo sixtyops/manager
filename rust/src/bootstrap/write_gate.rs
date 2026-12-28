@@ -163,8 +163,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unauthenticated_restore_request_does_not_block_shared_writes() {
+    async fn unauthenticated_restore_request_does_not_block_shared_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
         use axum::{Router, routing::post};
+        use hyper::service::Service;
+        use hyper_util::service::TowerToHyperService;
 
         let gate = Arc::new(RwLock::new(()));
         let app = Router::new()
@@ -173,31 +176,13 @@ mod tests {
                 post(|| async { StatusCode::UNAUTHORIZED }),
             )
             .layer(axum::middleware::from_fn_with_state(gate.clone(), admit));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let service = TowerToHyperService::new(app);
+        let request = Request::post(crate::recovery::web::ACTIVATE_PATH).body(Body::empty())?;
 
-        // Hold a shared read permit simulating an active request; an unauthenticated
-        // restore request must return immediately without queueing for write_owned().
-        let _active = gate.clone().read_owned().await;
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
-                .post(format!(
-                    "http://{addr}{}",
-                    crate::recovery::web::ACTIVATE_PATH
-                ))
-                .send(),
-        )
-        .await
-        .expect("unauthenticated restore must not block on exclusive write gate")
-        .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
-        server.abort();
+        let _active = gate.read_owned().await;
+        let response =
+            tokio::time::timeout(Duration::from_secs(2), service.call(request)).await??;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        Ok(())
     }
 }

@@ -113,7 +113,11 @@ def test_rust_inventory_roles_paging_and_atomic_writes(target, manager, admin_cl
         assert viewer.get("/api/aps?limit=500&offset=1").json()["aps"] == []
         assert viewer.get("/api/switches").json()["switches"] == []
 
-        edited = operator.put(path, json={**fields, "ip": "192.0.2.32"})
+        assert operator.put(path, json={**fields, "model": "updated"}).status_code == 200
+        readdress = {**fields, "ip": "192.0.2.32"}
+        assert operator.put(path, json=readdress).status_code == 403
+        assert viewer.get("/api/aps").json()["aps"][0]["ip"] == fields["ip"]
+        edited = admin_client.put(path, json=readdress)
         assert edited.status_code == 200
         rows = viewer.get(f"/api/aps?limit=1&site_id={site_id}").json()["aps"]
         assert [(row["id"], row["ip"]) for row in rows] == [(device_id, "192.0.2.32")]
