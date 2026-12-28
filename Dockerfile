@@ -1,11 +1,11 @@
-FROM node:24-bookworm-slim AS console
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS console
 WORKDIR /src/web
 COPY web/package*.json ./
 RUN npm ci --ignore-scripts
 COPY web/ ./
 RUN npm run build
 
-FROM rust:1.100.1-bookworm AS build
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends lld musl-tools \
     && rm -rf /var/lib/apt/lists/*
@@ -34,13 +34,13 @@ RUN CC_x86_64_unknown_linux_musl=musl-gcc \
     cargo build --manifest-path rust/Cargo.toml --release --locked \
     --bin sixtyops-manager --target x86_64-unknown-linux-musl
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 manager \
     && useradd --system --uid 10001 --gid manager --home-dir /app --no-create-home manager \
-    && install -d -o manager -g manager -m 0750 /app/data /app/keys
+    && install -d -o manager -g manager -m 0700 /app/data /app/keys
 
 WORKDIR /app
 COPY --from=build --chown=manager:manager \

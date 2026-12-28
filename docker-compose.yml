@@ -25,7 +25,8 @@ services:
       - no-new-privileges:true
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    pids_limit: 256
     mem_limit: 2g
     cpus: "2.0"
     restart: unless-stopped
