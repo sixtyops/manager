@@ -11,7 +11,11 @@ use serde_json::json;
 use tokio::{fs::File, io::AsyncWriteExt, task::spawn_blocking, time::timeout};
 use zeroize::Zeroizing;
 
-use crate::recovery::restore::{RestoreError, UPLOAD_PREFIX};
+use crate::{
+    auth::AdminSession,
+    bootstrap::write_gate::ExclusiveWriteGate,
+    recovery::restore::{RestoreError, UPLOAD_PREFIX},
+};
 
 use super::{
     Admin, ApiError, BACKUPS_PATH, Export, Input, SecretStore, StoreError, input,
@@ -62,11 +66,21 @@ pub(super) struct ActivateBackup {
 pub(super) async fn activate(
     State(store): State<SecretStore>,
     Extension(admin): Extension<Admin>,
+    Extension(session): Extension<AdminSession>,
+    gate: Option<Extension<ExclusiveWriteGate>>,
     body: Input<ActivateBackup>,
 ) -> Result<impl IntoResponse, Response> {
     let request = input(body).map_err(IntoResponse::into_response)?;
     let operation_id =
         operation_id_or_generate(request.operation_id).map_err(IntoResponse::into_response)?;
+    let _exclusive = match gate {
+        Some(Extension(gate)) => Some(gate.acquire().await),
+        None => None,
+    };
+    session
+        .revalidate(&store.database)
+        .await
+        .map_err(IntoResponse::into_response)?;
     let result = match store
         .activate(
             request.backup_id,

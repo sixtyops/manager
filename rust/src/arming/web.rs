@@ -3,7 +3,9 @@ mod registration;
 
 use registration::{register, register_challenge};
 
-use key_proof::{KeyOperation, active_key_count, authorize_key_change, key_challenge};
+use key_proof::{
+    KeyOperation, active_key_count, authorize_key_change, has_enrolled_key, key_challenge,
+};
 
 use axum::{
     Json, Router,
@@ -149,7 +151,7 @@ pub(crate) async fn authorize_passkey_policy(
     if !allow_dev_bench_key {
         return Err(AuthError::Forbidden);
     }
-    if active_key_count(conn).await? > 0 {
+    if has_enrolled_key(conn).await? {
         authorize_key_change(
             conn,
             origin,

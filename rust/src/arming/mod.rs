@@ -48,7 +48,7 @@ pub(crate) async fn dev_bench_grant(conn: &mut SqliteConnection, id: i64) -> sql
         .await
 }
 
-const BACKUP_ELIGIBLE: u8 = 0x08;
+pub(crate) const BACKUP_ELIGIBLE: u8 = 0x08;
 
 pub(crate) async fn require_hardware_key(conn: &mut SqliteConnection) -> sqlx::Result<bool> {
     sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM settings WHERE key=? AND value='false')")

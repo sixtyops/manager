@@ -3,8 +3,16 @@ use std::{
     sync::Arc,
 };
 
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+struct DeviceLogin {
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+}
 
 use crate::{
     admission::{ClaimWriter, clock},
@@ -82,15 +90,10 @@ impl TachyonExecutor {
         else {
             return ReconcileOutcome::StillUnknown { attempt_id };
         };
-        let Ok(connection) = serde_json::from_slice::<Value>(&secret) else {
+        let Ok(connection) = serde_json::from_slice::<DeviceLogin>(&secret) else {
             return ReconcileOutcome::StillUnknown { attempt_id };
         };
-        let (Some(username), Some(password)) = (
-            connection.get("username").and_then(Value::as_str),
-            connection.get("password").and_then(Value::as_str),
-        ) else {
-            return ReconcileOutcome::StillUnknown { attempt_id };
-        };
+        let (username, password) = (connection.username.as_str(), connection.password.as_str());
         let Ok(envelope) = serde_json::from_str::<Value>(&intent) else {
             return ReconcileOutcome::StillUnknown { attempt_id };
         };
@@ -285,11 +288,8 @@ impl TachyonExecutor {
                 .secret_for_poll(&secret_id, secret_version, false)
                 .await
                 .ok()?;
-            let connection: Value = serde_json::from_slice(&secret).ok()?;
-            let (username, password) = (
-                connection.get("username")?.as_str()?,
-                connection.get("password")?.as_str()?,
-            );
+            let connection: DeviceLogin = serde_json::from_slice(&secret).ok()?;
+            let (username, password) = (connection.username.as_str(), connection.password.as_str());
             let expected = ExpectedIdentity {
                 model,
                 role: Role::Ap,
@@ -399,15 +399,10 @@ impl TachyonExecutor {
         else {
             return false;
         };
-        let Ok(connection): Result<Value, _> = serde_json::from_slice(&connection_bytes) else {
+        let Ok(connection) = serde_json::from_slice::<DeviceLogin>(&connection_bytes) else {
             return false;
         };
-        let (Some(username), Some(password)) = (
-            connection.get("username").and_then(Value::as_str),
-            connection.get("password").and_then(Value::as_str),
-        ) else {
-            return false;
-        };
+        let (username, password) = (connection.username.as_str(), connection.password.as_str());
         let Ok(envelope) = serde_json::from_str::<Value>(&intent) else {
             return false;
         };
@@ -447,7 +442,8 @@ impl TachyonExecutor {
                         .map(String::from)
                 });
             let value = decoded.or_else(|| String::from_utf8(secret.to_vec()).ok());
-            let Some(value) = value else {
+            let Some(value) = value.filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+            else {
                 return false;
             };
             community = Some(value);

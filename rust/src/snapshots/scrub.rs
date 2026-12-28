@@ -181,60 +181,52 @@ pub(crate) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<Stri
     None
 }
 
+const NATIVE_SECRET_MARKERS: &str = "password|passphrase|passwd|pwd|psk|wpakey|wpa2key|wpa3key|\
+saekey|eapkey|wepkey|encryptionkey|presharedkey|sharedkey|authkey|privkey|privatekey|httpskey|\
+tlskey|sslkey|serverkey|clientkey|sshkey|authorizedkey|apikey|radiuskey|community|token|secret|\
+credential|webhook";
+const NATIVE_KEY_SEGMENTS: &str = "security|wireless|auth|aaa|users|snmp|ssh|radius|wireguard|https|httpd|tls|ssl|uisp|unms|cloud";
+
 fn is_native_secret_field(path: &str, name: &str) -> bool {
     let normalized: String = name
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|ch| ch.to_ascii_lowercase())
         .collect();
-    if [
-        "password",
-        "passphrase",
-        "passwd",
-        "psk",
-        "wpakey",
-        "wpa2key",
-        "wepkey",
-        "encryptionkey",
-        "presharedkey",
-        "sharedkey",
-        "authkey",
-        "privkey",
-        "privatekey",
-        "sshkey",
-        "authorizedkeys",
-        "apikey",
-        "radiuskey",
-        "community",
-        "token",
-        "secret",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
+    let lower_path = path.to_ascii_lowercase();
+    if NATIVE_SECRET_MARKERS
+        .split('|')
+        .any(|marker| normalized.contains(marker))
+        || (lower_path.contains("ssh") && lower_path.contains("key"))
+        || ((normalized == "uri"
+            || name
+                .rsplit_once('.')
+                .is_some_and(|(_, leaf)| leaf.eq_ignore_ascii_case("uri")))
+            && (lower_path.contains("unms") || lower_path.contains("uisp")))
     {
         return true;
     }
-    if normalized == "key"
+    let key_leaf = normalized == "key"
         || name
             .rsplit_once('.')
-            .is_some_and(|(_, leaf)| leaf.eq_ignore_ascii_case("key"))
-    {
-        let lower_path = path.to_ascii_lowercase();
-        return [
-            "security",
-            "wireless",
-            "auth",
-            "aaa",
-            "users",
-            "snmp",
-            "ssh",
-            "radius",
-            "wireguard",
-        ]
-        .iter()
-        .any(|segment| lower_path.contains(segment));
+            .is_some_and(|(_, leaf)| leaf.eq_ignore_ascii_case("key"));
+    key_leaf
+        && NATIVE_KEY_SEGMENTS
+            .split('|')
+            .any(|segment| lower_path.contains(segment))
+}
+
+fn looks_like_secret_value(value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return true;
     }
-    false
+    text.split_once("://").is_some_and(|(_, rest)| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        authority.contains('@')
+    })
 }
 
 fn scrub_native(
@@ -249,7 +241,7 @@ fn scrub_native(
             let mut clean = Map::new();
             for (name, value) in fields {
                 let field_path = format!("{path}/{name}");
-                if is_native_secret_field(&field_path, name) {
+                if is_native_secret_field(&field_path, name) || looks_like_secret_value(value) {
                     tags.insert(
                         field_path,
                         redact(value, device, &format!("{path}/{name}"), key)?,
@@ -268,7 +260,13 @@ fn scrub_native(
             .iter()
             .enumerate()
             .map(|(index, value)| {
-                scrub_native(value, device, key, &format!("{path}/{index}"), tags)
+                let item_path = format!("{path}/{index}");
+                if looks_like_secret_value(value) {
+                    tags.insert(item_path.clone(), redact(value, device, &item_path, key)?);
+                    Ok(Value::String(MARKER.into()))
+                } else {
+                    scrub_native(value, device, key, &item_path, tags)
+                }
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
@@ -980,5 +978,37 @@ mod tests {
                 .unwrap()
                 .contains("SYNTHETIC-SECRET")
         );
+    }
+
+    #[test]
+    fn native_scrub_redacts_vendor_secret_keys_and_embedded_secret_values() {
+        let input = json!({
+            "httpd.https.key": "SYNTHETIC-SECRET-https-key",
+            "sshd.auth.key.1.value": "SYNTHETIC-SECRET-ssh-key",
+            "unms.uri": "wss://nms.example:443+SYNTHETIC-SECRET-uisp+allowSelfSigned",
+            "systemUserAdminPwd": "SYNTHETIC-SECRET-epmp-pwd",
+            "httpsKey": "SYNTHETIC-SECRET-camel-key",
+            "wpa3Key": "SYNTHETIC-SECRET-wpa3-key",
+            "custom_cert": "-----BEGIN PRIVATE KEY-----\nSYNTHETIC-SECRET-pem\n-----END PRIVATE KEY-----",
+            "upstream": "https://user:SYNTHETIC-SECRET-pass@mirror.example/file",
+            "system.hostname": "tower-ap-1"
+        });
+        let mut tags = std::collections::BTreeMap::new();
+        let cleaned = super::scrub_native(&input, 7, &[9; 32], "", &mut tags).unwrap();
+        let serialized = serde_json::to_string(&cleaned).unwrap();
+        assert!(!serialized.contains("SYNTHETIC-SECRET"), "{serialized}");
+        assert_eq!(cleaned["system.hostname"], "tower-ap-1");
+        for field in [
+            "httpd.https.key",
+            "sshd.auth.key.1.value",
+            "unms.uri",
+            "systemUserAdminPwd",
+            "httpsKey",
+            "wpa3Key",
+            "custom_cert",
+            "upstream",
+        ] {
+            assert_eq!(cleaned[field], super::MARKER, "{field}");
+        }
     }
 }

@@ -857,15 +857,18 @@ def test_restore_activates_backup_and_drains_writers(target, admin_password, rec
 
 def restore_with_waiting_writers(manager, client, request, log_path):
     body = b'{"name":"Pre-restore write"}'
-    with log_path.open("rb") as log, ThreadPoolExecutor(max_workers=2) as executor:
+    with log_path.open("rb") as log, ThreadPoolExecutor(max_workers=3) as executor:
         log.seek(0, 2)
         with paused_json(manager, client, "/api/sites", body) as writer:
             restore = executor.submit(client.post, RESTORE, json=request, timeout=15)
+            wait_for_gate(log, exclusive=True)
+            queued_restore = executor.submit(client.post, RESTORE, json=request, timeout=20)
             wait_for_gate(log, exclusive=True)
             waiting = executor.submit(change_settings, manager, client.cookies)
             wait_for_gate(log, exclusive=False)
             writer.send(body)
             assert writer.getresponse().status == 200
+        assert queued_restore.result().status_code == 401
         assert waiting.result().status_code == 401
         return restore.result()
 
@@ -877,14 +880,10 @@ def restore_with_waiting_writers(manager, client, request, log_path):
 )
 def test_stalled_restore_body_releases_write_gate(target, recovery_source):
     manager, client, _ = recovery_source
-    with (target.work_dir / "manager.log").open("rb") as log, ThreadPoolExecutor() as executor:
-        log.seek(0, 2)
-        with paused_json(manager, client, RESTORE, b'{"backup_id":1}') as restore:
-            waiting = executor.submit(change_settings, manager, client.cookies)
-            wait_for_gate(log, exclusive=False)
-            assert restore.getresponse().status == 408
-        assert waiting.result().status_code == 200
-        assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
+    with paused_json(manager, client, RESTORE, b'{"backup_id":1}') as restore:
+        assert client.put("/api/settings", json={"temperature_unit": "f"}, timeout=5).status_code == 200
+        assert restore.getresponse().status == 408
+    assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
 
 
 def change_settings(manager, cookies):
