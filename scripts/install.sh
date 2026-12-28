@@ -5,11 +5,20 @@
 #
 # SIXTYOPS_GH_TOKEN is optional for the installer fetch.
 
-set -e
+set -euo pipefail
 
 INSTALL_DIR="${SIXTYOPS_INSTALL_DIR:-/opt/sixtyops}"
 BRANCH="${SIXTYOPS_BRANCH:-main}"
 COMPOSE="docker compose -f docker-compose.yml"
+
+if [[ ! "$INSTALL_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    echo "Error: SIXTYOPS_INSTALL_DIR must be an absolute path without special characters." >&2
+    exit 1
+fi
+if [[ ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    echo "Error: SIXTYOPS_BRANCH contains invalid characters." >&2
+    exit 1
+fi
 
 echo "=========================================="
 echo "  SixtyOps Manager - Installer"
@@ -22,13 +31,32 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# Resolve the repository URL for the installer fetch.
-if [ -n "${SIXTYOPS_REPO_URL:-}" ]; then
-    REPO_URL="$SIXTYOPS_REPO_URL"
-elif [ -n "${SIXTYOPS_GH_TOKEN:-}" ]; then
-    REPO_URL="https://oauth2:${SIXTYOPS_GH_TOKEN}@github.com/sixtyops/manager.git"
-else
-    REPO_URL="https://github.com/sixtyops/manager.git"
+# Resolve the repository URL without embedding credentials in command lines or .git/config.
+REPO_URL="${SIXTYOPS_REPO_URL:-https://github.com/sixtyops/manager.git}"
+ASKPASS_SCRIPT=""
+cleanup() {
+    if [ -n "$ASKPASS_SCRIPT" ] && [ -e "$ASKPASS_SCRIPT" ]; then
+        rm -f "$ASKPASS_SCRIPT"
+    fi
+}
+trap cleanup EXIT
+
+if [ -z "${SIXTYOPS_REPO_URL:-}" ] && [ -n "${SIXTYOPS_GH_TOKEN:-}" ]; then
+    OLD_UMASK="$(umask)"
+    umask 077
+    ASKPASS_SCRIPT="$(mktemp)"
+    cat > "$ASKPASS_SCRIPT" << 'ASKPASS'
+#!/bin/sh
+case "$1" in
+    *Username*) printf '%s\n' "oauth2" ;;
+    *Password*) printf '%s\n' "${SIXTYOPS_GH_TOKEN:-}" ;;
+    *) printf '\n' ;;
+esac
+ASKPASS
+    chmod 700 "$ASKPASS_SCRIPT"
+    umask "$OLD_UMASK"
+    export GIT_ASKPASS="$ASKPASS_SCRIPT"
+    export GIT_TERMINAL_PROMPT=0
 fi
 
 # Check for docker
@@ -76,6 +104,8 @@ chmod 700 data keys
 # Restore the configured remote URL after the installer fetch.
 CLEAN_REPO_URL="${SIXTYOPS_REPO_URL:-https://github.com/sixtyops/manager.git}"
 git -c safe.directory="$INSTALL_DIR" remote set-url origin "$CLEAN_REPO_URL"
+unset GIT_ASKPASS GIT_TERMINAL_PROMPT
+cleanup
 
 # Build and start
 echo "Building and starting services..."
@@ -113,6 +143,12 @@ Type=oneshot
 RemainAfterExit=yes
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 WorkingDirectory=$INSTALL_DIR
 ExecStart=/usr/bin/docker compose -f docker-compose.yml up -d
 ExecStop=/usr/bin/docker compose -f docker-compose.yml down

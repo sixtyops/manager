@@ -10,6 +10,9 @@ on:
       - 'Dockerfile'
       - '.github/workflows/install-smoke.yml'
 
+permissions:
+  contents: read
+
 concurrency:
   group: install-smoke-${{ github.ref }}
   cancel-in-progress: true
@@ -19,9 +22,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate Rust compose overlays
         run: docker compose -f docker-compose.yml -f docker-compose.standalone.yml config --quiet

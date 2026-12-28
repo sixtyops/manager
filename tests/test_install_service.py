@@ -8,7 +8,16 @@ import pytest
 
 
 INSTALLER = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
-CONTROLS = ("NoNewPrivileges", "PrivateTmp")
+CONTROLS = (
+    "NoNewPrivileges",
+    "PrivateTmp",
+    "ProtectHome",
+    "ProtectKernelTunables",
+    "ProtectKernelModules",
+    "ProtectControlGroups",
+    "RestrictSUIDSGID",
+    "LockPersonality",
+)
 
 
 def _extract_service(source):
@@ -132,7 +141,10 @@ def test_installer_bash_syntax_without_execution():
 
 def test_installer_uses_rust_compose_and_loopback_healthcheck():
     source = INSTALLER.read_text()
+    assert "set -euo pipefail" in source
     assert 'COMPOSE="docker compose -f docker-compose.yml"' in source
     assert "http://127.0.0.1:8000/healthz" in source
+    assert "GIT_ASKPASS" in source
+    assert "oauth2:${SIXTYOPS_GH_TOKEN}@" not in source
     assert "nginx" not in source
     assert "certbot" not in source

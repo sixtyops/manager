@@ -16,38 +16,51 @@ on:
         options:
           - production
 
+permissions: {}
+
+concurrency:
+  group: deploy-website
+  cancel-in-progress: false
+
 jobs:
   deploy:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-east-1
 
       - name: Sync to S3
+        env:
+          WEBSITE_S3_BUCKET: ${{ vars.WEBSITE_S3_BUCKET }}
         run: |
-          aws s3 sync website/ s3://${{ vars.WEBSITE_S3_BUCKET }}/ \
+          aws s3 sync website/ "s3://${WEBSITE_S3_BUCKET}/" \
             --delete \
             --exclude "DEPLOY.md" \
+            --exclude "infra.yml" \
             --exclude "icon-preview.html" \
             --cache-control "max-age=3600" \
             --content-type "text/html" \
             --exclude "*.css" --exclude "*.js" --exclude "*.svg" --exclude "*.png" --exclude "*.jpg" --exclude "*.ico" --exclude "*.woff2"
 
           # Re-sync assets with longer cache (fonts, css, js, images)
-          aws s3 sync website/assets/ s3://${{ vars.WEBSITE_S3_BUCKET }}/assets/ \
+          aws s3 sync website/assets/ "s3://${WEBSITE_S3_BUCKET}/assets/" \
             --cache-control "max-age=86400"
 
       - name: Invalidate CloudFront cache
+        env:
+          CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
         run: |
           aws cloudfront create-invalidation \
-            --distribution-id ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }} \
+            --distribution-id "${CLOUDFRONT_DISTRIBUTION_ID}" \
             --paths "/*"
