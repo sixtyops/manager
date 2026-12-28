@@ -52,7 +52,7 @@ Resources:
     Type: AWS::CloudFront::ResponseHeadersPolicy
     Properties:
       ResponseHeadersPolicyConfig:
-        Name: !Sub "${DomainName}-security-headers"
+        Name: sixtyops-net-security-headers
         Comment: Security response headers for static site
         SecurityHeadersConfig:
           StrictTransportSecurity:
