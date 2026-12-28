@@ -72,6 +72,15 @@ pub(super) async fn key_challenge(
     })))
 }
 
+// Losing the last eligible signer requires recovery, even if the owner changes role.
+pub(super) async fn has_enrolled_key(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hardware_keys WHERE revoked_at IS NULL AND dev_bench_key=0)",
+    )
+    .fetch_one(conn)
+    .await
+}
+
 pub(super) async fn active_key_count(tx: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
     let hardware_required = require_hardware_key(tx).await?;
     sqlx::query_scalar(

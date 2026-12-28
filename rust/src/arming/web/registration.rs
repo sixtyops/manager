@@ -8,7 +8,7 @@ use url::Url;
 
 use super::{
     Key, KeyOperation, Verify, Web, WebError, active_key_count, audit, authorize_key_change,
-    random_challenge, user_id,
+    has_enrolled_key, random_challenge, user_id,
 };
 use crate::{
     arming::{
@@ -121,7 +121,7 @@ pub(super) async fn register(
         hardware_required && !input.dev_bench_key,
     )?;
     let hardware_attested = fingerprint.is_some();
-    if active_key_count(&mut tx).await? > 0 {
+    if has_enrolled_key(&mut tx).await? {
         authorize_key_change(
             &mut tx,
             &web.origin,

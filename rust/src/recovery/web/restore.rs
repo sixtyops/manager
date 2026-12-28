@@ -12,6 +12,7 @@ use tokio::{fs::File, io::AsyncWriteExt, task::spawn_blocking, time::timeout};
 use zeroize::Zeroizing;
 
 use crate::{
+    auth::AdminSession,
     bootstrap::write_gate::ExclusiveWriteGate,
     recovery::restore::{RestoreError, UPLOAD_PREFIX},
 };
@@ -65,6 +66,7 @@ pub(super) struct ActivateBackup {
 pub(super) async fn activate(
     State(store): State<SecretStore>,
     Extension(admin): Extension<Admin>,
+    Extension(session): Extension<AdminSession>,
     gate: Option<Extension<ExclusiveWriteGate>>,
     body: Input<ActivateBackup>,
 ) -> Result<impl IntoResponse, Response> {
@@ -75,6 +77,10 @@ pub(super) async fn activate(
         Some(Extension(gate)) => Some(gate.acquire().await),
         None => None,
     };
+    session
+        .revalidate(&store.database)
+        .await
+        .map_err(IntoResponse::into_response)?;
     let result = match store
         .activate(
             request.backup_id,

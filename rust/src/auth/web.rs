@@ -14,8 +14,9 @@ use sqlx::SqlitePool;
 use url::{Origin, Url};
 
 use super::{
-    Admin, AuthError, AuthService, InventoryActor, Login, NewUser, SESSION_TTL, Setup,
-    authenticate,
+    Admin, AdminSession, AuthError, AuthService, InventoryActor, Login, NewUser, SESSION_TTL,
+    Setup, password,
+    session::authenticate_hash,
     settings::{Patch, Settings, SettingsService},
 };
 
@@ -96,8 +97,11 @@ async fn require_admin(
     next: Next,
 ) -> Result<Response, AuthError> {
     let mut conn = web.auth.db.acquire().await?;
-    let user = authenticate(&mut conn, session(req.headers(), web.secure), true).await?;
+    let token = session(req.headers(), web.secure).ok_or(AuthError::Unauthenticated)?;
+    let token_hash = password::digest(token);
+    let user = authenticate_hash(&mut conn, &token_hash, true).await?;
     drop(conn);
+    req.extensions_mut().insert(AdminSession(token_hash));
     req.extensions_mut().insert(Admin::new(user.username)?);
     Ok(next.run(req).await)
 }

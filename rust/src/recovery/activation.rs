@@ -282,7 +282,7 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.devices;
          DELETE FROM main.sites;
          DELETE FROM main.users;
-         DELETE FROM main.settings;
+         DELETE FROM main.settings WHERE key <> 'audit_syslog_last_sent_id';
          DELETE FROM main.secret_versions;
          DELETE FROM main.recovery_rotations;
          INSERT INTO main.settings (key, value) SELECT key, value FROM backup.settings

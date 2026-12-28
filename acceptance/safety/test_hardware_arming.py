@@ -299,6 +299,15 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         assert "last active arming key" in denied.json()["detail"]
         assert client.get(f"/api/arming/grants/{grant_id}").json()["status"] == "active"
 
+        users = client.get("/api/users").json()["users"]
+        owner = next(user["id"] for user in users if user["username"] == "admin")
+        assert client.post("/api/users", json={
+            "username": "second-admin", "password": admin_password, "role": "admin",
+        }).status_code == 200
+        login(client, "second-admin", admin_password)
+        assert client.patch(f"/api/users/{owner}", json={"enabled": False}).status_code == 200
+        assert client.post(assertion_path, json={"operation": "enroll"}).status_code == 403
+
         second_key = ec.generate_private_key(ec.SECP256R1())
         second_credential = b"acceptance-second-yubikey"
         second_public_key = second_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
@@ -319,6 +328,7 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         )
         denied = client.post("/api/arming/keys", json=second_registration)
         assert denied.status_code == 403, denied.text
+        assert client.patch(f"/api/users/{owner}", json={"enabled": True}).status_code == 200
         enroll = client.post(assertion_path, json={"operation": "enroll"})
         assert enroll.status_code == 200, enroll.text
         assert enroll.json()["allow_credentials"] == [_b64(credential_id)]
