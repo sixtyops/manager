@@ -15,6 +15,20 @@ if [[ ! "$INSTALL_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
     echo "Error: SIXTYOPS_INSTALL_DIR must be an absolute path without special characters." >&2
     exit 1
 fi
+# ProtectHome hides both the configured path and any symlink target under these directories.
+check_service_path() {
+    case "$1/" in
+        /home/*|/root/*|/run/user/*)
+            echo "Error: SIXTYOPS_INSTALL_DIR must be outside /home, /root and /run/user (ProtectHome)." >&2
+            exit 1
+            ;;
+    esac
+}
+configured_path=$(realpath -ms "$INSTALL_DIR")
+resolved_path=$(realpath -m "$INSTALL_DIR")
+check_service_path "$configured_path"
+check_service_path "$resolved_path"
+
 if [[ ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
     echo "Error: SIXTYOPS_BRANCH contains invalid characters." >&2
     exit 1

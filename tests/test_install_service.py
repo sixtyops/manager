@@ -1,5 +1,6 @@
-"""Render only the installer's service heredoc, without running the installer."""
+"""Check installer paths and render the service without running installation steps."""
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -18,6 +19,33 @@ CONTROLS = (
     "RestrictSUIDSGID",
     "LockPersonality",
 )
+
+
+@pytest.mark.parametrize(
+    "install_dir, allowed",
+    [
+        ("/home", False),
+        ("/home/user/app", False),
+        ("/srv/../home/app", False),
+        ("/root/app", False),
+        ("/run/user/1000/app", False),
+        ("/homebrew/app", True),
+    ],
+)
+def test_install_path_respects_protect_home(install_dir, allowed):
+    validation, marker, _ = INSTALLER.read_text().partition("# Check for root/sudo")
+    assert marker
+    result = subprocess.run(
+        ["/bin/bash", "-c", validation],
+        env={"PATH": os.environ["PATH"], "SIXTYOPS_INSTALL_DIR": install_dir},
+        capture_output=True,
+        text=True,
+    )
+    if allowed:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1
+        assert "ProtectHome" in result.stderr
 
 
 def _extract_service(source):
