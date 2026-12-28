@@ -174,6 +174,12 @@ pub async fn serve_with_backup_clock(
         .map_err(StartupError::Bind)?;
     let mut inventory = inventory::Inventory::new(recovery.clone(), admission.job_revision.clone());
     inventory.manager_bind_ip = Some(bind_address.ip());
+    inventory.allow_loopback_devices = match public_origin.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
     let gate = std::sync::Arc::new(RwLock::new(()));
     let app = Router::new()
         .route("/healthz", get(health::check))

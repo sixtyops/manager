@@ -120,15 +120,19 @@ fn record_site_lease_blocked(kind: PollKind, id: i64) {
 }
 
 fn is_unicast_peer_address(address: IpAddr) -> bool {
-    match address {
+    match address.to_canonical() {
         IpAddr::V4(address) => {
             !address.is_loopback()
                 && !address.is_unspecified()
                 && !address.is_multicast()
                 && !address.is_broadcast()
+                && !address.is_link_local()
         }
         IpAddr::V6(address) => {
-            !address.is_loopback() && !address.is_unspecified() && !address.is_multicast()
+            !address.is_loopback()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_unicast_link_local()
         }
     }
 }

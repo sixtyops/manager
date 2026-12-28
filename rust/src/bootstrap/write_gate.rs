@@ -26,6 +26,16 @@ use tokio_util::io::ReaderStream;
 
 pub(crate) type SharedWritePermit = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 
+/// Deferred exclusive write-gate handle passed to post-auth restore activation.
+#[derive(Clone)]
+pub(crate) struct ExclusiveWriteGate(Arc<RwLock<()>>);
+
+impl ExclusiveWriteGate {
+    pub(crate) async fn acquire(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        wait_for_permit(Arc::clone(&self.0).write_owned(), true).await
+    }
+}
+
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) fn has_upload_deadline(request: &Request) -> bool {
@@ -44,11 +54,15 @@ pub(super) async fn admit(
     let activation = request.method() == Method::POST
         && request.uri().path() == crate::recovery::web::ACTIVATE_PATH;
     let permit = if activation {
-        (Some(wait_for_permit(gate.write_owned(), true).await), None)
+        // Defer exclusive locking until after CSRF, admin auth, and input validation.
+        request
+            .extensions_mut()
+            .insert(ExclusiveWriteGate(Arc::clone(&gate)));
+        None
     } else {
         let shared = Arc::new(wait_for_permit(gate.read_owned(), false).await);
         request.extensions_mut().insert(Arc::clone(&shared));
-        (None, Some(shared))
+        Some(shared)
     };
 
     let expired = Arc::new(AtomicBool::new(false));
@@ -146,5 +160,44 @@ mod tests {
             assert_eq!(has_upload_deadline(&request), exempt);
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_restore_request_does_not_block_shared_writes() {
+        use axum::{Router, routing::post};
+
+        let gate = Arc::new(RwLock::new(()));
+        let app = Router::new()
+            .route(
+                crate::recovery::web::ACTIVATE_PATH,
+                post(|| async { StatusCode::UNAUTHORIZED }),
+            )
+            .layer(axum::middleware::from_fn_with_state(gate.clone(), admit));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Hold a shared read permit simulating an active request; an unauthenticated
+        // restore request must return immediately without queueing for write_owned().
+        let _active = gate.clone().read_owned().await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!(
+                    "http://{addr}{}",
+                    crate::recovery::web::ACTIVATE_PATH
+                ))
+                .send(),
+        )
+        .await
+        .expect("unauthenticated restore must not block on exclusive write gate")
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        server.abort();
     }
 }

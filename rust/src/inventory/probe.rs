@@ -51,6 +51,25 @@ impl Endpoint {
     }
 }
 
+pub(super) fn is_forbidden_device_ip(
+    ip: IpAddr,
+    manager_bind_ip: Option<IpAddr>,
+    allow_loopback: bool,
+) -> bool {
+    let ip = ip.to_canonical();
+    let disallowed_special = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local(),
+    };
+    if disallowed_special {
+        return true;
+    }
+    !allow_loopback
+        && (ip.is_loopback() || manager_bind_ip.map(|bind| bind.to_canonical()) == Some(ip))
+}
+
 pub(crate) async fn probe_tls(
     State(inventory): State<super::Inventory>,
     Extension(actor): Extension<InventoryActor>,
@@ -65,6 +84,13 @@ pub(crate) async fn probe_tls(
     let Ok(ip) = input.ip.parse::<IpAddr>() else {
         return reply(StatusCode::BAD_REQUEST, "Enter a valid radio IP address.");
     };
+    if is_forbidden_device_ip(
+        ip,
+        inventory.manager_bind_ip,
+        inventory.allow_loopback_devices,
+    ) {
+        return reply(StatusCode::BAD_REQUEST, "Enter a valid radio IP address.");
+    }
     let pending = sqlx::query_scalar::<_, bool>(concat!(
         "SELECT EXISTS (SELECT 1 FROM devices d WHERE d.ip=? AND ",
         crate::firmware::leases::pending_firmware_recovery!("d.id"),
@@ -489,6 +515,34 @@ mod tests {
             "status line split across TCP segments must still be detected"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn forbidden_device_ip_blocks_special_and_non_dev_loopback() {
+        let bind = Some(IpAddr::from([127, 0, 0, 1]));
+        for blocked in [
+            "0.0.0.0",
+            "::",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_forbidden_device_ip(ip, bind, false), "{blocked}");
+            assert!(is_forbidden_device_ip(ip, bind, true), "{blocked}");
+        }
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = loopback.parse().unwrap();
+            assert!(is_forbidden_device_ip(ip, bind, false), "{loopback}");
+            assert!(!is_forbidden_device_ip(ip, bind, true), "{loopback}");
+        }
+        assert!(!is_forbidden_device_ip(
+            IpAddr::from([192, 0, 2, 10]),
+            bind,
+            false
+        ));
     }
 
     #[tokio::test]

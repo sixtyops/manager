@@ -201,6 +201,7 @@ enum Change {
 pub(crate) struct Inventory {
     store: SecretStore,
     pub(crate) manager_bind_ip: Option<std::net::IpAddr>,
+    pub(crate) allow_loopback_devices: bool,
     revision: watch::Sender<()>,
     job_revision: watch::Sender<()>,
     subscribers: std::sync::Arc<tokio::sync::Semaphore>,
@@ -211,6 +212,7 @@ impl Inventory {
         Self {
             store,
             manager_bind_ip: None,
+            allow_loopback_devices: true,
             revision: watch::channel(()).0,
             job_revision,
             subscribers: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBERS as usize)),

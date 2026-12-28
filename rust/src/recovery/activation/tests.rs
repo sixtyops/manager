@@ -1232,3 +1232,42 @@ async fn restore_external_source_preserves_key_identity_and_burned_version() {
         *current
     );
 }
+
+#[tokio::test]
+async fn restore_never_imports_hardware_key_disable_or_syslog_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let key = restore_fixture(&store, &admin).await;
+    store.export(21, admin.clone()).await.unwrap();
+    let path = store.export_path(21).await.unwrap();
+
+    // Tamper the backup settings table with a hardware-key disable and high syslog cursor.
+    let mut backup =
+        SqliteConnection::connect_with(&sqlx::sqlite::SqliteConnectOptions::new().filename(path))
+            .await
+            .unwrap();
+    sqlx::raw_sql(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES
+             ('arming.require_hardware_key', 'false'),
+             ('audit_syslog_last_sent_id', '999999999');",
+    )
+    .execute(&mut backup)
+    .await
+    .unwrap();
+    backup.close().await.unwrap();
+
+    store.activate(21, 22, Some(key), &admin).await.unwrap();
+    let mut conn = store.database.acquire().await.unwrap();
+    assert!(
+        crate::arming::require_hardware_key(&mut conn)
+            .await
+            .unwrap()
+    );
+    let syslog_cursor: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'audit_syslog_last_sent_id'")
+            .fetch_optional(&mut *conn)
+            .await
+            .unwrap();
+    assert!(syslog_cursor.is_none());
+}

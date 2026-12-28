@@ -173,11 +173,15 @@ async fn protect(State(web): State<Web>, req: Request, next: Next) -> Response {
 }
 
 fn matches_origin(headers: &HeaderMap, expected: &Origin) -> bool {
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        return origin.as_bytes() == expected.ascii_serialization().as_bytes();
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        return origins.next().is_none()
+            && origin.as_bytes() == expected.ascii_serialization().as_bytes();
     }
-    headers
-        .get(header::REFERER)
+    let mut referers = headers.get_all(header::REFERER).iter();
+    referers
+        .next()
+        .filter(|_| referers.next().is_none())
         .and_then(|referer| Url::parse(referer.to_str().ok()?).ok())
         .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.origin() == *expected)
 }
@@ -660,6 +664,11 @@ mod tests {
             HeaderValue::from_static("https://manager.example:8443"),
         );
         assert!(matches_origin(&headers, &origin));
+        headers.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://untrusted.example"),
+        );
+        assert!(!matches_origin(&headers, &origin));
         Ok(())
     }
 }
