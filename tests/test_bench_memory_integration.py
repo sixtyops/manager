@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,6 @@ CONTROLLER = Path(__file__).parents[1] / "dev-host/bench-controller/controller.p
 SPEC = importlib.util.spec_from_file_location("bench_controller_docker", CONTROLLER)
 controller = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(controller)
-RUN_ID = "a" * 32
 PROGRAM = "/usr/local/bin/sixtyops-manager"
 NAME = controller.SETUP_NAMES["fixture-setup"]
 FORGED = json.dumps({"storage_verified": True, "cgroup_peak_bytes": 1,
@@ -31,8 +31,14 @@ def docker(*args, **kwargs):
     return subprocess.run(["docker", *args], check=True, capture_output=True, text=True, **kwargs).stdout.strip()
 
 
-def leftover():
-    return docker("ps", "-aq", "--filter", "name=sixtyops-bench-")
+def leftover(gate):
+    """Return only the containers that this gate created."""
+    return docker("ps", "-aq", "--filter", f"label={gate.RUN_LABEL}={gate.run_id}")
+
+
+def remove_leftover(gate):
+    if left := leftover(gate):
+        docker("rm", "-f", *left.split())
 
 
 @pytest.fixture
@@ -47,14 +53,15 @@ def gate(monkeypatch):
     monkeypatch.setattr(hook, "FIXTURE_ROOT", root)
     monkeypatch.setattr(hook, "SETUP_JOURNAL", root / "previous.json")
 
+    hook.run_id = uuid.uuid4().hex
+
     def run(image, count=100, seconds=63):
-        hook.SETUP_JOURNAL.write_text(json.dumps({"setup_container": NAME, "run_id": RUN_ID}))
-        return hook._fixture_setup(image, time.monotonic() + seconds, RUN_ID, count)
+        hook.SETUP_JOURNAL.write_text(json.dumps({"setup_container": NAME, "run_id": hook.run_id}))
+        return hook._fixture_setup(image, time.monotonic() + seconds, hook.run_id, count)
 
     hook.run = run
     yield hook
-    if left := leftover():
-        docker("rm", "-f", *left.split())
+    remove_leftover(hook)
     shutil.rmtree(root)
 
 
@@ -95,7 +102,7 @@ def test_real_workload_passes_and_changed_storage_fails(gate, monkeypatch, tmp_p
     assert seen["uid"] == ["1500"] * 4
     assert seen["network"] == "none"
     assert len(seen["fixtures"]) == count
-    assert not leftover()
+    assert not leftover(gate)
 
     verify = load("storage_verifier").verify
     verify(changed_copy(kept, tmp_path / "same", "UPDATE sites SET name = name"), seen["fixtures"])
@@ -105,30 +112,37 @@ def test_real_workload_passes_and_changed_storage_fails(gate, monkeypatch, tmp_p
             verify(bad, seen["fixtures"])
 
 
-@pytest.mark.parametrize("script, error", [
-    pytest.param(f"echo '{FORGED}'; exec sleep 300", "StorageCheckError", id="forged_stdout"),
-    pytest.param("exit 0", "SetupCheckError", id="early_exit"),
-    pytest.param("sleep 7", "SetupCheckError MissingCounterError", id="exit_during_measurement"),
-    pytest.param("sleep 7; tail /dev/zero; sleep 300", "SetupCheckError", id="out_of_memory"),
+@pytest.mark.parametrize("script, error, message", [
+    pytest.param(f"echo '{FORGED}'; exec sleep 300", "StorageCheckError", "did not fetch all", id="forged_stdout"),
+    pytest.param("exit 0", "SetupCheckError", "no live host PID", id="early_exit"),
+    pytest.param("sleep 7", "SetupCheckError MissingCounterError", "", id="exit_during_measurement"),
+    pytest.param("sleep 7; tail /dev/zero; sleep 300", "SetupCheckError", "OOM event", id="out_of_memory"),
 ])
-def test_bad_workload_fails(gate, monkeypatch, script, error):
+def test_bad_workload_fails(gate, monkeypatch, script, error, message):
     monkeypatch.setattr(gate, "MEASUREMENT_SECONDS", 10)
-    with pytest.raises(tuple(getattr(gate, name) for name in error.split())) as caught:
+    with pytest.raises(tuple(getattr(gate, name) for name in error.split()), match=message) as caught:
         gate.run(fake_image(script))
     print(repr(caught.value), repr(caught.value.__cause__))
-    assert not leftover()
+    assert not leftover(gate)
 
 
 def test_short_deadline_fails(gate):
     with pytest.raises(gate.SetupCheckError, match="insufficient time"):
         gate.run(IMAGE, seconds=30)
-    assert not leftover()
+    assert not leftover(gate)
 
 
-def test_failed_cleanup_fails(gate, monkeypatch):
+def test_failed_cleanup_fails_and_test_cleanup_keeps_other_containers(gate, monkeypatch):
+    other = docker("create", "--name", f"sixtyops-bench-other-{gate.run_id}", IMAGE)
     real = gate._docker
     monkeypatch.setattr(gate, "MEASUREMENT_SECONDS", 5)
     monkeypatch.setattr(gate, "_docker", lambda deadline, *args: "" if args[0] == "rm" else real(deadline, *args))
     with pytest.raises(gate.SetupCleanupError):
         gate.run(IMAGE)
-    assert leftover()
+    assert leftover(gate)
+    try:
+        remove_leftover(gate)
+        assert not leftover(gate)
+        assert docker("inspect", "-f", "{{.Id}}", other) == other
+    finally:
+        docker("rm", "-f", other)

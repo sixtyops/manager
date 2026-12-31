@@ -57,6 +57,8 @@ COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 REQUEST_ID = re.compile(r"[0-9]{1,20}-[0-9]{1,10}")
 DOCKER = "/usr/bin/docker"
 GH = "/usr/bin/gh"
+LEGACY_MEMORY_ROW = {"configs", "successful_fetches", "stored_snapshots",
+                     "retained_rss_mb", "peak_rss_mb", "allocation_growth_mb"}
 
 
 class BenchError(RuntimeError):
@@ -144,8 +146,12 @@ def read_pending_result(state=None, *, clock=time.time):
             or any(not isinstance(pending[key], str) or not pattern.fullmatch(pending[key])
                    for key, pattern in bindings.items())):
         raise BenchError("invalid pending bench result envelope")
-    for size in (100, 200):
-        validate_interval_evidence(pending[f"memory_{size}"])
+    rows = [pending[f"memory_{size}"] for size in (100, 200)]
+    # An older controller stored candidate measurements. Discard them after the binding checks.
+    legacy = all(isinstance(row, dict) and row.keys() == LEGACY_MEMORY_ROW for row in rows)
+    if not legacy:
+        for row in rows:
+            validate_interval_evidence(row)
     if state is not None and (
             pending["run_id"] != state["run_id"]
             or any(pending[key] != state.get("request", {}).get(key) for key in ("request_id", "sha", "digest"))):
@@ -163,7 +169,7 @@ def read_pending_result(state=None, *, clock=time.time):
         if state is None and pending["recovery_verified"] is not True:
             raise BenchError("pending acceptance has no verified recovery")
         age = clock() - acceptance["completed_at"]
-    if pending.get("storage_verified") is not True or not 0 <= age < RESULT_MAX_AGE:
+    if legacy or pending.get("storage_verified") is not True or not 0 <= age < RESULT_MAX_AGE:
         PENDING_RESULT.unlink()
         sync_state_directory()
         return None

@@ -1224,6 +1224,44 @@ def test_legacy_pending_result_without_storage_proof_is_retired(host):
     assert not list(host.results.glob("*.result.json"))
 
 
+@pytest.mark.parametrize("journal", ["saved", "absent"])
+def test_pending_result_from_an_older_controller_is_retired(host, journal):
+    controller.run_candidate(REQUEST)
+    pending = json.loads(controller.PENDING_RESULT.read_text())
+    for size in (100, 200):
+        pending[f"memory_{size}"] = {
+            "configs": size, "successful_fetches": size, "stored_snapshots": size,
+            "retained_rss_mb": 40.0, "peak_rss_mb": 50.0, "allocation_growth_mb": 1.5,
+        }
+    if journal == "absent":
+        controller.restore()
+        controller.write_pending_result(pending)
+        for result in host.results.glob("*.json"):
+            result.unlink()
+    else:
+        controller.PENDING_RESULT.write_text(json.dumps(pending))
+
+    controller.restore()
+
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not controller.PENDING_RESULT.exists()
+    assert not host.state.exists()
+    assert not list(host.results.glob("*.json"))
+
+
+def test_pending_result_with_one_older_row_is_rejected(host):
+    controller.run_candidate(REQUEST)
+    pending = json.loads(controller.PENDING_RESULT.read_text())
+    pending["memory_100"] = dict.fromkeys(controller.LEGACY_MEMORY_ROW, 1)
+    controller.PENDING_RESULT.write_text(json.dumps(pending))
+
+    with pytest.raises(controller.BenchError, match="invalid interval evidence"):
+        controller.restore()
+
+    assert controller.PENDING_RESULT.exists()
+    assert not list(host.results.glob("*.json"))
+
+
 def test_candidate_route_recovery_record_blocks_new_request(host, monkeypatch, capsys):
     controller.record_state({"candidate_route": {"network_pending": True}})
     run = []
