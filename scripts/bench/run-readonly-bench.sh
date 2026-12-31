@@ -179,7 +179,7 @@ if [ "$mode" = rust-peer-poll ] || [ "$mode" = rust-scheduled-ntp ]; then
   fi
   if [ "$mode" = rust-peer-poll ] && { [ ! -f "$repo/rust/src/main.rs" ] \
     || ! grep -q '__rust-peer-poll' "$repo/rust/src/main.rs" \
-    || ! grep -q '^bench = \[\]' "$repo/rust/Cargo.toml"; }; then
+    || ! grep -q '^bench = \[' "$repo/rust/Cargo.toml"; }; then
     refuse "checked-out head lacks the feature-gated bench subcommand"
   fi
   toolchain=$(rustc --version 2>/dev/null | awk '{print $2}')
