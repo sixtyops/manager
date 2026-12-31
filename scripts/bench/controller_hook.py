@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run bounded offline memory probes for a verified candidate image."""
+"""Measure the snapshot workload in a verified candidate image from the host."""
 
 import json
 import math
@@ -17,15 +17,12 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from memory_probe_contract import parse_memory_result
-
 DOCKER = "/usr/bin/docker"
 IMAGE = "ghcr.io/sixtyops/manager"
-PROBE = Path(__file__).with_name("rust-memory-probe")
+WORKLOAD = ("/usr/local/bin/sixtyops-manager", "__snapshot-memory")
 VERIFIER = Path(__file__).with_name("storage_verifier.py")
 STORAGE_FILES = {"bench.db": 16 << 20, "bench.db-wal": 32 << 20, "bench.key": 128}
 STORAGE_SECONDS = 10
-OUTPUT_LIMIT = 4096
 NO_CREATE = 42
 PROBE_UID = 1500
 PROBE_GID = 1500
@@ -74,32 +71,6 @@ def _remaining(deadline):
     if seconds <= 0:
         raise TimeoutError("memory probe deadline expired")
     return seconds
-
-
-def _read_probe(command, deadline):
-    _remaining(deadline)
-    with subprocess.Popen(
-        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as process:
-        try:
-            output = bytearray()
-            with selectors.DefaultSelector() as ready:
-                ready.register(process.stdout, selectors.EVENT_READ)
-                while True:
-                    if not ready.select(_remaining(deadline)):
-                        raise TimeoutError("memory probe output deadline expired")
-                    chunk = os.read(process.stdout.fileno(), OUTPUT_LIMIT + 1 - len(output))
-                    if not chunk:
-                        break
-                    output.extend(chunk)
-                    if len(output) > OUTPUT_LIMIT:
-                        raise ValueError("memory probe output exceeds its limit")
-            if process.wait(timeout=_remaining(deadline)) != 0:
-                raise RuntimeError("memory probe failed")
-            return output
-        finally:
-            if process.poll() is None:
-                process.kill()
 
 
 def _isolation():
@@ -259,7 +230,7 @@ def _write_journal(state):
 
 
 @contextmanager
-def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id, options=()):
+def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
     work_end = deadline - 10
     try:
         if _lookup(work_end, name):
@@ -270,7 +241,7 @@ def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id, opti
         container_id = _docker(
             work_end, "create", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
             *_isolation(), "--workdir", "/",
-            "--mount", mount, *options, "--entrypoint", entrypoint, image, *args,
+            "--mount", mount, "--entrypoint", entrypoint, image, *args,
         )
     except (FileNotFoundError, PermissionError, TimeoutError) as error:
         raise NoCreateError("Docker create could not start") from error
@@ -331,16 +302,21 @@ def _preflight(image, deadline, run_id):
 
 
 def _fixture_records(count):
+    """Build unique exports that match the shape of a Tachyon AP config."""
     def config(index):
-        interfaces = {
-            f"lan{port}": {
-                "ifname": f"eth0.{port}", "proto": "static", "ipaddr": f"198.51.100.{index}",
-                "netmask": "255.255.255.0", "gateway": "198.51.100.254",
-                "dns": ["203.0.113.53", "203.0.113.54"], "mtu": 1500, "zone": f"lan{port}",
-            }
-            for port in range(1, 9 + index % 9)
+        users = [{
+            "username": f"user{number}", "level": number, "enabled": True,
+            "type": "admin" if number == 0 else "read-only", "password": secrets.token_hex(16),
+        } for number in range(1 + index % 9)]
+        return {
+            "network": {"zones": {"wan": {
+                "mode": "dhcp", "macaddr": f"02:00:00:00:00:{index:02x}",
+                "management": {"proto": "802.1q", "use_zone_ip": True, "vlan": 12,
+                               "ip": {"enabled": False, "ipaddr": f"198.51.100.{index}"}},
+            }}},
+            "services": {"snmp": {"enabled": True}},
+            "system": {"name": secrets.token_hex(16), "users": users},
         }
-        return {"network": {"interfaces": interfaces}, "system": {"name": secrets.token_hex(16)}}
 
     return {
         f"192.0.2.{index}": json.dumps(config(index), sort_keys=True, separators=(",", ":"))
@@ -498,21 +474,13 @@ def _fixture_setup(image, deadline, run_id, count):
             path.chmod(0o666)
             gate.listen(128)
             gate.setblocking(False)
-            source = Path(directory) / "rust-memory-probe"
-            source.write_bytes(PROBE.read_bytes())
-            source.chmod(0o555)
             fixtures = _fixture_records(count)
         except OSError as error:
             raise NoCreateError("fixture socket setup failed") from error
         mount = f"type=bind,src={path},dst={FIXTURE_SOCKET},readonly"
-        options = [
-            "--mount", f"type=bind,src={source},dst=/bench-probe,readonly",
-            "-e", f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}",
-            "-e", f"SIXTYOPS_MEMORY_FIXTURE={FIXTURE_SOCKET}",
-            "-e", "MANAGER_DB_PATH=/tmp/bench.db",
-        ]
-        with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, "/bench-probe",
-                             [], deadline, run_id, options) as identity:
+        entrypoint, command = WORKLOAD
+        with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, entrypoint,
+                             [command, str(count)], deadline, run_id) as identity:
             try:
                 evidence = _measure(gate, identity, deadline - 10, fixtures, served := set())
             except (FileNotFoundError, KeyError) as error:
@@ -523,43 +491,6 @@ def _fixture_setup(image, deadline, run_id, count):
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 raise StorageCheckError("probe storage verification failed") from error
             return {**evidence, "storage_verified": True}
-
-
-def _run_probe(digest, run_id, name, count, deadline):
-    command = [
-        DOCKER, "create", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
-        *_isolation(),
-        "-e", f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}",
-        "--mount", f"type=bind,src={PROBE},dst=/bench-probe,readonly",
-        "-e", "MANAGER_DB_PATH=/tmp/bench.db", "--entrypoint", "/bench-probe",
-        IMAGE + "@" + digest,
-    ]
-    try:
-        _remaining(deadline)
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    except (OSError, TimeoutError) as error:
-        raise NoCreateError("Docker create could not start") from error
-    with process:
-        try:
-            output, error_output = process.communicate(timeout=_remaining(deadline))
-        finally:
-            if process.poll() is None:
-                process.kill()
-        if process.returncode != 0:
-            if (not output.strip() and any(
-                    line.startswith("Error response from daemon:")
-                    and "Conflict" not in line
-                    and "is already in use" not in line
-                    for line in error_output.splitlines())):
-                sys.exit(48)
-            raise RuntimeError("Docker create failed")
-    container_id = output.strip()
-    if not re.fullmatch(r"[0-9a-f]{64}", container_id):
-        raise ValueError("Docker did not return a memory probe container ID")
-    output = _read_probe([DOCKER, "start", "-a", container_id], deadline)
-    result = parse_memory_result(output, count)
-    _remaining(deadline)
-    return result
 
 
 def main():
@@ -589,20 +520,7 @@ def main():
             return _preflight(image, deadline, run_id)
         print(json.dumps(_fixture_setup(image, deadline, run_id, int(counts[0]))))
         return
-    try:
-        digest, run_id, name, raw_count, raw_deadline = sys.argv[1:]
-        deadline = float(raw_deadline)
-        if not math.isfinite(deadline) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-            raise ValueError
-        if (not re.fullmatch(r"[0-9a-f]{32}", run_id)
-                or raw_count not in ("100", "200")
-                or name != f"bench-{run_id}-memory-{raw_count}"):
-            raise ValueError
-    except ValueError as error:
-        raise NoCreateError("invalid memory probe arguments") from error
-    count = int(raw_count)
-    results = {f"memory_{count}": _run_probe(digest, run_id, name, count, deadline)}
-    sys.stdout.write(json.dumps(results, separators=(",", ":")) + "\n")
+    raise NoCreateError("invalid bench hook mode")
 
 
 if __name__ == "__main__":
