@@ -341,8 +341,7 @@ All notable changes to this project are documented in this file.
 - Set up the first admin and sign in to Rust Manager with an admin, operator, or viewer account.
 - For remote access, use a TLS reverse proxy on the Manager host.
 - Signed-in users can read saved settings. Only administrators can change them.
-- The Rust queue checks each scheduled claim against its maintenance window. It
-- accounts for daylight saving time and defers new starts at the cutoff.
+- The Rust queue checks each scheduled claim against its maintenance window. It accounts for daylight saving time and defers new starts at the cutoff.
 - Add the Rust recovery store and encrypted SQLite export. The store accepts secrets after recovery key verification.
 - Manager keeps its recovery key in a private directory outside the database directory.
 - Rotate the Rust data key while Manager serves secret reads. The saved recovery key opens backups from before and after rotation.
@@ -470,7 +469,7 @@ All notable changes to this project are documented in this file.
 - Keep model values out of access files.
 - Rebuilt sixtyops.net as a static site with no third-party requests. It adds a vendor support table that matches shipping capability flags, safety controls, an agent prompt and setup steps.
 - Make the console calmer: one filled primary action per view, quiet text actions, and a segmented Fleet status filter. Move Back up config, Edit, Copy IP, Open radio UI and Remove into a "More actions" menu on each Fleet row.
-- Manager identifies any Cambium ePMP radio by generation (ePMP AC or ePMP AX), not by a fixed SKU list. It discovers, polls, and backs up unlisted SKUs. Firmware and config writes stay off for Cambium.
+- Manager identifies any Cambium ePMP radio by generation (ePMP AC or ePMP AX), not by a fixed SKU list. It discovers, polls, and backs up unlisted SKUs. Config writes stay off for Cambium. Firmware updates stay off for ePMP AX.
 - The Firmware tab now shows the next automatic rollout first: the window, the cutoff, and the eligible radios by model, with the canary group first. One YubiKey touch creates, approves, and arms the plan.
 - Set a target version per firmware family, or check for updates, from the same tab. Manual upload and manual approval move under "Advanced".
 - Build and publish the Rust Manager v2.0.0 binary and container image.
