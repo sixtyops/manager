@@ -4,6 +4,8 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - 'rust/src/main.rs'
+      - 'rust/src/lib.rs'
       - 'rust/src/memory_probe.rs'
       - 'rust/src/snapshots/**'
       - 'rust/migrations/**'
