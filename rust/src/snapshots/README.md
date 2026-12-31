@@ -1,4 +1,4 @@
-# Tachyon config snapshot history
+# Config snapshot history
 
 Sign in as an admin, operator, or viewer to read config snapshot history.
 
@@ -26,10 +26,12 @@ expired results when it processes a backup claim.
 
 ## Daily backup
 
-Manager starts daily backups for Tachyon devices with verified credentials,
-serial numbers, and approved certificates. The first backup becomes due one
-hour after certificate approval. A successful manual backup also satisfies
-the daily schedule. Manager keeps the last good version if a backup fails.
+Manager starts daily backups for backup-capable devices (Tachyon, Cambium ePMP,
+and Ubiquiti Wave, per `supports_backup` in `rust/src/devices/registry.rs`) with
+verified credentials, serial numbers, and approved certificates. The first
+backup becomes due one hour after certificate approval. A successful manual
+backup also satisfies the daily schedule. Manager keeps the last good version
+if a backup fails.
 
 Scheduled backups use the same four worker slots as manual backups. Health
 polls have separate workers. The queue prevents simultaneous reads of a device

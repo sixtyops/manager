@@ -6,9 +6,9 @@ For detailed recovery signals, bridge tables, and dual-address behavior, see [do
 
 - **Registry vendor key:** `tachyon`
 - **Family:** `tachyon`
-- **Supported roles:** AP, CPE (Switch `TNS-100` in progress under `#1506` / `#1507`)
+- **Supported roles:** AP, CPE, Switch (`TNS-100` registered for read-only poll, backup, and SNMP location)
 - **Transport:** Pinned TLS (443)
-- **Shipped stages:** Stage 1 (shipped), Stage 2 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`), Stage 3 (lab-proven and shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`)
+- **Shipped stages:** Stage 1 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`, `TNS-100`; preliminary read-only for `TNA-303L-65-LIB`, `TNA-305A`, `TNA-305X`), Stage 2 (shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`), Stage 3 (lab-proven and shipped for `TNA-301`, `TNA-303X`, `TNA-303L-65`)
 
 ## Discovery and Authentication
 
@@ -71,20 +71,21 @@ Stage 3 support remains preliminary for `TNA-303L-65-LIB`, `TNA-305A`,
 
 ### TNA-303L-65 bench proof
 
-On 2026-12-21, a hardware-key-armed rollout upgraded the `TNA-303L-65` CPE
-at `100.66.52.241` from `1.15.1.8541` to `1.15.2.8648`. The test ran on
-sixtyops manager dev (`sixtyops-dev`) at commit
-`5d3e8c64d18682e1434712dfaa26e326a346cbe7`.
+On 2026-12-21, a hardware-key-armed rollout upgraded the dedicated lab `TNA-303L-65` CPE
+from `1.15.1.8541` to `1.15.2.8648`. The test ran on
+sixtyops manager dev at commit
+`5d3e8c64d18682e1434712dfaa26e326a346cbe7`. Device address, host alias, and hardware
+serial stay in the private lab access record per [dev-hardware-validation.md](../dev-hardware-validation.md#private-access-records).
 See the [bench result](https://github.com/sixtyops/manager/pull/1682#issuecomment-7918235458).
 
 | Evidence | Result |
 | --- | --- |
-| Verified serial | `TNA303L462500245` |
+| Verified serial | Matched private lab record (redacted) |
 | Image | `tna-303l-1.15.2-r8648-20261202-sysupgrade.bin` |
 | SHA-256 | `bda2d0a24dbb9a3d1a74e1860f0411235080e6d78f9048b5ed533b08211bd890` |
-| Rollout 31, grant 28, attempt 22 | `staging` → `activating` → `reconnecting` → `succeeded` with outcome `verified` |
+| Rollout, grant, and attempt lifecycle | `staging` → `activating` → `reconnecting` → `succeeded` with outcome `verified` |
 | Live `/cgi.lua/bootbank` | Active bank 2 ran `1.15.2 rev 8648`. Backup bank 1 retained `1.15.1 rev 8541`. |
-| Two consecutive Manager read-backs | Both verified `1.15.2.8648` with `measured_status=online` and `last_error=None` at `observed_at` values `1797868862` and `1797868950`. |
+| Two consecutive Manager read-backs | Both verified `1.15.2.8648` with `measured_status=online` and `last_error=None`. |
 
 ### Update and reboot sequence
 

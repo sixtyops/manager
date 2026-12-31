@@ -83,7 +83,7 @@ including review fixes and delivery checks. `agentd` is the only PR scheduler.
 
 **Key points:** Close outage risks before adding convenience. Keep each change small.
 
-**Detail:** This ranking follows the current code and design docs.
+**Detail:** The Python v1 files referenced below (`app.py`, `tachyon.py`, `poller.py`) are no longer in the repository; the current service lives under `rust/src/`.
 
 | Rank | Gap and user impact | Code or plan to reuse |
 |---|---|---|
