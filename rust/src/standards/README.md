@@ -40,7 +40,7 @@ It resolves fields on demand.
 
 Values support JSON types. For a secret, send
 `{"secret":{"id":"reference-name","version":1}}` as the field value.
-The exact B6 version must exist. Manager returns `{"redacted":true}` in
+The exact secret store version must exist. Manager returns `{"redacted":true}` in
 place of the reference. Device use and secret lifecycle checks belong to
 the executor and secret store.
 

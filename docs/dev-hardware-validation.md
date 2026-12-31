@@ -122,12 +122,12 @@ check `poe_out`, `poe_fault`, and `link`.
 Follow [Reserve the shared bench](#reserve-the-shared-bench) before changing
 PoE.
 
-Use `TachyonClient.get_config()` to read the full config. Change only
-`ethernet.ports.<port>.poe` and pass the full config to
-`TachyonClient.apply_config()`. First call it with `dry_run=True`; after the
-dry run succeeds, apply the same config with `preserve_user_passwords=True`.
-Pass `preserve_user_passwords=True` on the dry run as well, so stored user
-password hashes remain unchanged through the full-config round trip.
+Read the switch's full configuration through the Tachyon config endpoint
+(`GET /cgi.lua/config`). Change only `ethernet.ports.<port>.poe` and submit the
+full configuration document while preserving existing stored user password
+hashes through the round trip. Validate the exact payload with `?dry_run=true`
+first; only after the dry run succeeds, apply the identical document without
+`dry_run`.
 
 Power-cycle the port in this order:
 

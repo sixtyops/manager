@@ -11,10 +11,9 @@ the Manager origin with each request that changes inventory.
   Each list uses the matching response key. Filter a device list by `site_id`.
 - Register a device with `POST /api/devices`. Send `ip`, `username`, and
   `password`. Manager returns `id` and the normalized `ip`. The API also
-  accepts `site_id`, `vendor`, `model`, and `role` (`ap`, `cpe`, or `router`).
-  Only a CPE requires and accepts `parent_device_id`. Router inventory
-  cannot use a radio reader, backup job, or write permit.
-  Switch registration requires a later slice.
+  accepts `site_id`, `vendor`, `model`, and `role` (`ap`, `cpe`, `router`, or
+  `switch`). Only a CPE requires and accepts `parent_device_id`. Router
+  inventory cannot use a radio reader, backup job, or write permit.
 - Edit device fields with `PUT /api/devices/{id}`. Send the full device
   fields. Omit both credential fields to keep the saved version. Supply both
   fields to stage a new version. Delete a device with `DELETE /api/devices/{id}`.
@@ -36,8 +35,9 @@ Manager does not contact the device during inventory changes.
 With a Manager session, read all sites and their APs with
 `GET /api/topology`. Each AP has a `cpes` list. A CPE whose AP is in another
 site appears in its site's `unlinked_cpes` list. Use the same device ID across
-inventory and topology. Each site lists its routers in `routers`.
-The response includes `total_routers` across all sites.
+inventory and topology. Each site lists its routers in `routers` and its
+switches in `switches`. The response includes `total_routers` and
+`total_switches` across all sites.
 
 Inventory and topology report `online`, `offline`, or `unknown`.
 `last_seen_at` is the UTC Unix second of the last successful observation.

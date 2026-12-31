@@ -9,7 +9,10 @@ when it previews the plan and again when it creates the rollout.
 **Detail:** The YubiKey challenge binds the ordered device list, exact images,
 versions, window, and cutoff. Manager saves this list so the operator can
 authorize the exact plan. A change to the list requires a new plan and touch.
-The first ramp allows one write and recovery sequence at a time. The executor
+The first ramp (`ramp_ordinal == 1`) is strictly serial: one write and recovery
+sequence at a time across the rollout. Post-soak windows (`ramp_ordinal >= 2`)
+permit explicit bounded cross-site waves (`max_concurrent` in `1..=16`,
+default `1`) with at most one active write per site. The executor
 checks the stored cutoff before each start. At cutoff it holds pending devices
 and lets active recovery finish. The next window derives candidates again
 from inventory. It cannot reuse the prior window's plan or grant.

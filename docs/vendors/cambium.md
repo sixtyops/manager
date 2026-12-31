@@ -6,7 +6,7 @@
 - **Families:** `epmp-ac`, `epmp-ax`
 - **Supported roles:** AP and CPE on both generations
 - **Transport:** Pinned TLS (443)
-- **Shipped stages:** Stage 1 (shipped), Stage 2 (held), Stage 3 (held; `devices/cambium/firmware.rs` is test-gated)
+- **Shipped stages:** Stage 1 (shipped), Stage 2 (held), Stage 3 (lab-verified and shipped for `ePMP AC` via `devices/cambium/firmware.rs`; held for `ePMP AX`)
 
 ## Discovery and Authentication
 
@@ -44,8 +44,7 @@ candidates (RCs). A catalog entry does not authorize a device update.
 
 ## Firmware Rollout (Stage 3)
 
-Manager keeps `supports_firmware: false`. These lab observations do not
-authorize rollout.
+In [the registry](../../rust/src/devices/registry.rs), `ePMP AC` sets `supports_firmware: true` (lab-verified), while `ePMP AX` keeps `supports_firmware: false`. Each firmware release still requires operator approval and hardware-key arming. These lab stepping-stone observations do not by themselves authorize a fleet rollout.
 
 ### ePMP AC stepping stones
 
