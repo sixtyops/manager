@@ -122,6 +122,7 @@ def test_zip_link_entry_fails_before_open(monkeypatch):
     ("fingerprint", "suite_fingerprint mismatch"),
     ("expired", "artifact binding, expiry, or digest mismatch"),
     ("artifact_digest", "artifact binding, expiry, or digest mismatch"),
+    ("source_tag", "signed source predicate does not match release tag and commit"),
     ("source", "signed source predicate does not match release tag and commit"),
     ("signer", "attestation verification failed"),
     ("missing", "missing required fields"),
@@ -205,6 +206,8 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
     predicate = {"tag": release_tag, "sha": candidate_sha}
     if fault == "source":
         predicate["sha"] = "d" * 40
+    if fault == "source_tag":
+        predicate["tag"] = "v1.2.3-dev1"
     completed = SimpleNamespace(stdout=json.dumps([{
         "verificationResult": {"statement": {"predicate": predicate}}
     }]))
@@ -223,6 +226,12 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
         assert verifier.main() is None
         command = calls[0][0][0]
         assert command[command.index("--signer-digest") + 1] == approved["build_signer_digest"]
+        assert (command[command.index("--signer-workflow") + 1]
+                == "sixtyops/manager/.github/workflows/build-provenance.yml")
+        # The bench calls the build workflow by commit, so its certificate never names a branch.
+        assert not any(str(part).startswith("--cert-identity") for part in command)
+        assert command[command.index("--repo") + 1] == "sixtyops/manager"
+        assert "--deny-self-hosted-runners" in command
     elif fault == "signer":
         with pytest.raises(verifier.subprocess.CalledProcessError):
             verifier.main()
