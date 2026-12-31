@@ -239,7 +239,7 @@ Do not edit a published file.
 
 The JSON contains exactly `digest`, `sha`, `tag`, and `request_id`. Use `sha256:`
 followed by 64 lowercase hex digits, a 40-digit lowercase hex commit SHA, and
-a `vX.Y.Z-devN` tag. For `request_id`, join the run ID and attempt number with
+a `vX.Y.Z-devN` tag or `v2.0.0`. For `request_id`, join the run ID and attempt number with
 a hyphen, for example `123456-1`. Use 1 to 20 decimal digits for the ID and
 1 to 10 for the attempt. Use a fresh ID and attempt pair for each request.
 Read the diagnostic result in `results/<request_id>.result.json`. The request

@@ -40,6 +40,20 @@ def test_build_provenance_uses_only_github_hosted_runner_and_required_permission
         assert actual_permissions == expected_permissions
 
 
+@pytest.mark.parametrize(("tag", "accepted"), [
+    ("v2.0.0", True), ("v2.0.0-dev1", True), ("v1.4.1-dev10", True),
+    ("v2.0.1", False), ("v1.4.1", False), ("v2.0.0-dev", False), ("v2.0.0-rc1", False),
+    ("v2.0.0\n", False), ("xv2.0.0", False), ("v2.0.0x", False), ("v2x0x0", False),
+    ("2.0.0", False), ("latest", False), ("", False),
+])
+def test_build_provenance_accepts_only_supported_source_tags(tag, accepted):
+    steps = yaml.load(SOURCE, Loader=yaml.BaseLoader)["jobs"]["verify"]["steps"]
+    step = next(step for step in steps if step.get("name") == "Validate tag input")
+    result = subprocess.run(["bash", "-c", step["run"]], env={**os.environ, "TAG": tag},
+                            capture_output=True, text=True, check=False)
+    assert (result.returncode == 0) is accepted, result.stdout + result.stderr
+
+
 def test_release_verifier_precedes_publication():
     source = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
     workflow = yaml.load(source, Loader=yaml.BaseLoader)

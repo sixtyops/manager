@@ -130,7 +130,7 @@ def main():
     result = subprocess.run([
         "gh", "attestation", "verify", "oci://ghcr.io/sixtyops/manager@" + record["digest"],
         "--repo", "sixtyops/manager",
-        "--cert-identity", "https://github.com/sixtyops/manager/.github/workflows/build-provenance.yml@refs/heads/main",
+        "--signer-workflow", "sixtyops/manager/.github/workflows/build-provenance.yml",
         "--signer-digest", approved["build_signer_digest"],
         "--deny-self-hosted-runners",
         "--predicate-type", "https://github.com/sixtyops/manager/attestations/verified-source/v1",
