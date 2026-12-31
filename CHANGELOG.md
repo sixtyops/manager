@@ -322,6 +322,268 @@ All notable changes to this project are documented in this file.
 - Startup removes stored settings for the retired RADIUS server.
 - Retire the disabled dev hardware and SSO workflows. Release benches will use the `dev-bench` workflow under construction in [#944](https://github.com/sixtyops/manager/issues/944).
 
+## 2.0.0 - 2026-12-30
+
+### Added
+- Manager can stage a unique per-device admin password with a durable rotation record. The device keeps its verified password until Manager proves the new one. No device writes run yet.
+- Polls, backups and restores skip a device while its password rotation is open. The device list API reports the open rotation, and recovery status reports rotations since the last backup.
+- Manager lists public Cambium ePMP releases and caches the latest stable image for each of ten product variants.
+- Set a minimum interval between firmware updates for each family. Mark a pinned security update to bypass that interval.
+- Admins can snooze scheduled firmware updates for a site or device for 7, 14, or 30 days. An AP snooze includes its CPEs. Resume updates early in Fleet.
+- Pin a discovered firmware release that is not downloaded yet. Manager downloads it and checks the digest before a rollout can use it. The target shows Downloading or Verify failed, with a retry of the same version.
+- Add an optional OpenBao Transit password source for password rotation staging. Manager keeps the encrypted device credentials available during an outage.
+- Standards accept `timezone`, `dns`, `client_isolation`, and `https_only`. Fleet compliance reads Tachyon timezone and DNS, ePMP DNS, and Wave DNS and client isolation from backups. Other vendor fields show Unknown.
+- Manager now supports firmware rollouts for Tachyon TNA-303L-65 radios.
+- Add an opt-in Manager dev hardware acceptance stage with offline checks for device scope, write validation, and recovery.
+- Fail the bench run if redaction or log writing fails.
+- Add the Rust Manager binary with SQLite startup checks and a live health endpoint.
+- On shutdown, Manager allows up to five seconds for active HTTP requests to finish.
+- Set up the first admin and sign in to Rust Manager with an admin, operator, or viewer account.
+- For remote access, use a TLS reverse proxy on the Manager host.
+- Signed-in users can read saved settings. Only administrators can change them.
+- The Rust queue checks each scheduled claim against its maintenance window. It
+- accounts for daylight saving time and defers new starts at the cutoff.
+- Add the Rust recovery store and encrypted SQLite export. The store accepts secrets after recovery key verification.
+- Manager keeps its recovery key in a private directory outside the database directory.
+- Rotate the Rust data key while Manager serves secret reads. The saved recovery key opens backups from before and after rotation.
+- Upload and validate encrypted Manager backups with the saved recovery key. Validation leaves the live store unchanged.
+- Manager 2.0 can activate a validated backup with its saved recovery key.
+- Restore signs out all users and clears device observations.
+- Add site and device inventory APIs to the Rust server. Keep device credentials in the encrypted secret store.
+- Show site topology and device status through the API and send bounded updates over an authenticated WebSocket.
+- Set configuration standards by scope and see which assignment supplies each device field.
+- Assign standards to AP groups and inherit them on member APs and their CPEs.
+- Register Tachyon APs through the Rust API and list their polled status.
+- Approve each AP certificate pin through the public pin approval route.
+- Administrators can read paged audit events in the Rust API. The audit log reports rejected sign-ins as refused.
+- Manager 2.0 saves configuration intent and global Stop across restarts.
+- Manager records the start and result of each permitted configuration write.
+- A failed configuration attempt closes its window. An admin must resolve the hold before work can start in a later window.
+- The WebSocket sends the latest active configuration job on connect and after a new job is accepted.
+- Signed-in users can list and read stored Tachyon config snapshots through the Rust API.
+- Admins and operators can save a scrubbed config snapshot from a verified Tachyon device through the Rust API.
+- Compare scrubbed versions and back up verified Tachyon devices daily. Keep the newest 50 versions and preserve linked snapshots.
+- Add the Cambium ePMP reader for Manager 2.0.0. Local tests cover identity and native configuration export.
+- Wave debug logs show the running firmware platform after a verified read. Unknown builds report `unknown`.
+- Rust Manager can store checksum-verified firmware uploads and record administrator approval for an exact Tachyon model and version pair.
+- After a restore, an administrator must approve each image again. Manager records the new approval in the audit log.
+- Preview a configuration draft to see capability gaps, affected devices, and the maintenance window before approval.
+- Require a valid preview proof to approve a configuration draft. Reject approval for changes with class Unknown.
+- Use nine new read-only MCP tools to inspect topology, firmware, rollouts, maintenance windows, system status, backup history and audit events.
+- Show configuration attempt status. Let submitters and administrators cancel configuration jobs.
+- Verify Tachyon NTP changes through the configuration executor and link scrubbed snapshots to the write audit.
+- Audit rows can store the actor type and result.
+- Older audit rows keep unknown values as null.
+- The config worker can admit one Safe plan per device, field, and standard revision.
+- The worker stays off until a production executor is available.
+- Add a scheduled NTP bench mode with private input files and redacted evidence.
+- All bench modes accept the shared AP access file with NTP fields. The scheduled NTP bench requires complete evidence to pass.
+- Add approved single-device Tachyon firmware staging and activation through the Rust API.
+- Verify the running version after reboot and refuse attempts while global Stop is active.
+- Added hardware security key registration and plan bound arming grants for fleet work.
+- Added verified grant status and single use grant consumption.
+- Add an admin API for serial Tachyon firmware rollouts.
+- Each rollout freezes device order and requires a hardware YubiKey grant for its plan and window.
+- Run approved Tachyon configuration jobs with hardware key arming, encrypted snapshots, and full readback.
+- Apply NTP, remote syslog, and SNMP changes while preserving unrelated settings.
+- Rust polling now discovers and verifies Cambium ePMP and Ubiquiti Wave devices.
+- Their read drivers are mounted in production.
+- Add an embedded Rust v2 operator dashboard for fleet, safety, compliance, hardware key arming, and audit workflows.
+- Serve dashboard assets from the binary with a strict same-origin content security policy.
+- The standards drift API reports read-only compliance across supported vendors.
+- The v2 dashboard shows fleet compliance status and drift details.
+- Add a radio with only IP address, username, and password. Manager discovers the rest from the radio and syncs the site from SNMP location.
+- Show an SNMP location mismatch badge with a Hardware YubiKey-armed fix action when a radio reports a different location than its assigned site.
+- Add a read-only MCP server (`sixtyops-manager mcp`) with fleet config-hinting prompts.
+- The operator's AI agent can inspect sites, devices, scrubbed backups, standards, and drift, then draft standards and preview blast radius. Fleet writes still require the operator's physical Hardware YubiKey touch.
+- Add the vendor/model registry as the single source of truth for supported devices, with the Tachyon write gate reading it instead of a duplicate list.
+- Add the vendor-driver skill and the fast vendor conformance gate (`lint_vendors.py`, run by `lint_manager.py --all`) so registry, poll SQL, backup, and SNMP location handling cannot drift.
+- Manager can discover the MikroTik hEX S over pinned SSH and verify an encrypted first-add snapshot in the bench build.
+- The bench can test one manual ARM64 CHR update. Physical and scheduled RouterOS updates remain disabled.
+- Manager now adds a CPE that a trusted AP reports. Manager pins the CPE certificate on first contact and tries the parent AP credentials.
+- The CPE appears in Fleet under its AP. A later certificate change still fails closed.
+- Manager now lists routers separately in site topology. Discovery checks the approved HTTPS endpoint before login and stops on a refused or changed certificate.
+- Fleet now renders as a collapsible site hierarchy from `GET /api/topology` with WCAG color-and-shape status indicators, live status filter chips, and persistent `/ws` updates (broadcasts newly trusted radios, SNMP site moves, and auto-discovered CPEs in real time).
+- Added an Edit Radio dialog (IP, site, role, parent AP, optional credentials), a two-snapshot colorized config diff picker, and a backup download link after creating an encrypted backup.
+- The `/login` and `/setup` pages are now styled with the shared design tokens, and the viewer role sees a read-only console with write actions hidden.
+- Log a structured `ap.peers_reconciled` summary for every AP peer reconciliation, with counts for onboarded, relocated, and each skip reason.
+- Ignore all-zero placeholder MAC addresses when registering device radio MACs.
+- Add a Settings tab with operations and rollout settings and admin-only human user management.
+- Administrators can change a user's role or disable the account. Disabling a user signs out that user at once.
+- The operator can drag and drop a firmware file in Step 1 and see its name and size before upload.
+- The operator can list uploaded firmware artifacts, copy a full SHA-256, and use an artifact to prefill the approval and rollout steps without retyping the checksum.
+- Log secret-free structural diagnostics when a Ubiquiti Wave read is rejected.
+- Include only JSON key names, array shapes, and field types in the log.
+- Never log device values, addresses, serials, or credentials.
+- Manager now finds a missing AP's new address from its connected CPEs and moves the AP record to the verified address.
+- Manager reads connected SMs from supported ePMP AP tables and reports rejected reads with the step, HTTP status and known field types. It keeps credentials and device identifiers out of these reports.
+- Detect radios with HTTPS disabled during Add Radio probing and polling, and show a prominent HTTPS-off warning with an Open HTTP login link so the operator can enable HTTPS. Manager never sends credentials over HTTP.
+- Add separate SSH host key and HTTPS certificate trust for read-only MikroTik CHR discovery.
+- Manager now reads connected stations from a trusted Wave AP during the poll.
+- Manager adds each valid station as a peer of the AP. A missing or failed stations reply does not block the AP poll.
+- Manager stores a validated Wave MAC in interface MACs after a poll.
+- Show reachable radios that Manager cannot manage yet as not manageable, not offline, with a dedicated Fleet filter and summary count.
+- Scheduled firmware rollouts now dispatch automatically when their maintenance window opens, under the live YubiKey grant of the admin who armed the plan.
+- The rollout form now defaults to the next maintenance window when the schedule is enabled, and shows the resolved window hours and latest start time.
+- Administrators can approve an intentional firmware downgrade with the new allow-downgrade option.
+- Downgrades stay blocked by default. Same-version installs stay blocked.
+- Manager downloads verified Tachyon firmware. Administrators can pin a version and prepare a scheduled rollout for hardware arming.
+- Fleet IP addresses open the radio in a new tab.
+- CPE rows show a tree connector and AP rows show their CPE count.
+- Use the Overview tiles to check site health, review activity and estimate when eligible devices will finish.
+- Admins can preview the next wave on a time bar and save the first window limit before arming work.
+- Administrators can allow passkeys for arming in Settings. Hardware keys remain required by default.
+- Allowing passkeys requires proof from an existing arming key when one is registered.
+- Manager now opens the SvelteKit console at /. Use Firmware to review targets, confirm downgrades and arm a rollout.
+- The /next address redirects to the same console.
+- Manager now reads Tachyon TNS-100 switches and lists them under their site as read-only devices.
+- Add an opt-in software WebAuthn key and a scheduled firmware bench driver for the dedicated dev lab.
+- Manager discovers Ubiquiti Wave stable, release candidate, and beta firmware for Wave APs and Wave Nano.
+- Manager can now discover and cache firmware from a configured HTTP or HTTPS mirror. It verifies each file against the SHA-256 digest in manifest.json.
+- Weather Guard blocks scheduled firmware updates when the temperature is below the configured limit or a current reading is unavailable. The weather status API shows the current reading and any hold reason.
+- Tap the activity icon on Overview to check firmware progress, holds, and recent results.
+- Drag the glass highlight to change tabs, trend views, compliance filters, or the rollout curve preview. Icons show how each curve groups radios by night.
+- Dark mode uses black and charcoal surfaces. The console follows the system motion setting. Use the hour picker in Firmware → Options to set the maintenance window and check its duration.
+- Show the requested concurrency ceiling and the effective serial limit in scheduled firmware previews.
+- Set a Linear concurrency limit from 1 to 16 in Firmware options. The console shows the requested limit, the nightly cap of five and the engine's effective limit.
+- Add one-step single-device (`/api/configs/{ip}/download`) and fleet ZIP (`/api/configs/export`) downloads for scrubbed, site-and-device-named configs, and surface backup history and default latest-two diffs in the operator console.
+- Tachyon TNS-100 switches now get encrypted config backups and pre-update config exports. Manager reads the switch SNMP location for Site sync.
+- Admins can retry a failed device poll. Manager limits retries to one per device every 15 seconds.
+- The topology API shows AP-reported model, firmware, and system name hints for unverified CPEs.
+- Hints disappear after direct verification and never authorize writes.
+- Manager detects Tachyon TNA-305A, TNA-305X, and TNA-303L-65-LIB radios and polls, backs up, and reads the SNMP site for them.
+- Manager downloads TNA-305 firmware. Config writes and firmware updates for these models stay blocked until lab proof.
+
+### Changed
+- Show each firmware version in the Updates drawer as one row with one status word, such as Waiting, Ready, Blocked or Beta. Tap the word to see why.
+- The Updates drawer shows the version that Latest resolves to for each model. It skips files that Manager cannot verify.
+- The row shows "After save" while an unsaved pin, Latest or beta change decides the version.
+- Record the password derivation source and key version for each rotation. A failed derivation consumes its allocated version.
+- Add firmware dispatch for Ubiquiti Wave and Cambium ePMP. Accept ePMP two-part versions such as 4.8 as zero-patch releases. Require bench proof before production admission.
+- Use release approvals for new firmware builds. Allow approved Cambium uploads as rollout targets and explicit device selection for scheduled dev-bench tests. Save Wave pre-update snapshots from JSON and system.cfg exports. Accept Wave idle upgrade responses and log rejected status or uploads with sanitized diagnostics.
+- Click outside any dialog to close it. Snooze updates is now a hover icon on site and device rows. Download fleet configs uses a download icon.
+- Hide Firmware Targets families that have no radios and a default policy. Show one row per family with a Follow or Pinned select. Show short rollout start times and lowercase family names in Rollout History.
+- Fleet filters open in a popover under Filters. Add Vendor, Role and Snoozed filters, a site menu with device counts, and removable active-filter chips. Remove the Fleet Refresh button.
+- Require fresh readback before retrying an uncertain configuration write.
+- Poll due devices fairly across sites. Reserve poll capacity for first contact and health checks.
+- The Rust peer poll reads its expected AP model from `SIXTYOPS_BENCH_AP_MODEL`.
+- Keep model values out of access files.
+- Rebuilt sixtyops.net as a static site with no third-party requests. It adds a vendor support table that matches shipping capability flags, safety controls, an agent prompt and setup steps.
+- Make the console calmer: one filled primary action per view, quiet text actions, and a segmented Fleet status filter. Move Back up config, Edit, Copy IP, Open radio UI and Remove into a "More actions" menu on each Fleet row.
+- Manager identifies any Cambium ePMP radio by generation (ePMP AC or ePMP AX), not by a fixed SKU list. It discovers, polls, and backs up unlisted SKUs. Firmware and config writes stay off for Cambium.
+- The Firmware tab now shows the next automatic rollout first: the window, the cutoff, and the eligible radios by model, with the canary group first. One YubiKey touch creates, approves, and arms the plan.
+- Set a target version per firmware family, or check for updates, from the same tab. Manual upload and manual approval move under "Advanced".
+- Build and publish the Rust Manager v2.0.0 binary and container image.
+- Run Manager in a non-root container with bounded CPU and memory.
+- Reject primary UI forms that request device or firmware metadata Manager can discover.
+- Check rendered checkbox alignment and flag North Star #5 UI regressions in review focus.
+- Firmware Timing fills in the browser time zone for new schedules. Choose another zone from the list if needed.
+- Use the scheduled updates switch to set the maintenance window. Each rollout still needs arming.
+- Overview shows the maintenance window, config drift and a line graph of the fleet share on the desired firmware version. The console shows times with AM and PM.
+- Offline counts stay neutral outside maintenance windows. Offline CPEs stay informational at all times.
+- Choose a nightly firmware rollout curve and see when arming starts. Overview shows live progress and holds. Review pending radio pins directly in Fleet.
+- Enable production firmware rollouts for Wave-AP-Micro and ePMP AC.
+- A stepping-stone target upgrades older radios and skips newer radios unless the operator confirms a downgrade.
+- Remove unused droplet, merged-shape and frosted-card effects from the liquid-glass shader.
+- Firmware updates admit only models that the device registry marks as lab-proven: Tachyon TNA-301, TNA-303X and TNA-303L-65, Cambium ePMP AC and Ubiquiti Wave-AP-Micro.
+- Manual firmware updates now block unproven Tachyon models (TNA-303L-65-LIB, TNA-305A, TNA-305X and TNS-100), as scheduled updates already do.
+- Config permits, results, and no-effect releases now also require a registry model with proven config write support for the device role. TNA-303L-65-LIB, TNA-305A, and TNA-305X fail closed at permit time. Before this change, the Tachyon config read and standards admission already refused these models.
+- Fleet shows radio hostnames first, with lighter type for IP addresses and versions, and links to each family's firmware target. Overview links to missing targets.
+- Firmware groups versions by vendor, combines the schedule and safeguards, and shows compact rollout history.
+- The console follows the system theme. Rollout history groups devices by firmware family and target version. Failed groups open first.
+- Fleet mobile aligns the hostname/IP and model/version columns, and a tap on a device result in Firmware Progress shows the IP, the starting version, and the elapsed time.
+
+### Fixed
+- Cancelling a failed scheduled rollout keeps its maintenance window blocked. Planning can resume in a later window.
+- Fix firmware uploads that fail when the multipart body arrives in large chunks.
+- Fleet shows a green check when Wave and ePMP firmware matches its target. Hover over a device indicator to check its status.
+- Audit verification reports Syslog forwarding as disabled when the configured address is invalid.
+- Keep the dev hardware lock connected when the bench wrapper starts pytest on macOS.
+- Bench write procedures stop when a previous run leaves an unresolved recovery record.
+- Restore saved Tachyon certificate fingerprints as pending for administrator approval.
+- Accept a verified poll in the same second as discovery. Reject results from claims made before restore.
+- Rust backup restore keeps device config snapshots and their last successful capture time.
+- Manager logs and audits overdue Tachyon config backups and repeated backup failures. If configured, Manager sends one Slack alert per incident.
+- Keep health polls running at the minimum poller concurrency.
+- Service token use, create, and revoke events now use the shared audit logger.
+- The audit rows remain part of the service-token transaction.
+- Manager tracks a Tachyon CPE after it moves to another AP.
+- Manager defers moves when identity or destination ownership is unclear.
+- Require signed WebAuthn registration proofs and hardware armed grants before configuration writes.
+- Reconcile interrupted config writes after restart while Global Stop is active.
+- Keep queued config writes blocked until the operator clears Stop.
+- The approved config run waits briefly for a transient poll or backup site lease to clear.
+- The load test reports the API error body when restart recovery fails.
+- Background polls and backups now yield a site to an armed queued configuration job while Global Stop is inactive. Polling continues during Global Stop.
+- The Add radio dialog now reads the radio certificate and lets the operator trust it inline before credentials are sent. The fleet list shows pending, discovering, and online states correctly and refreshes itself until discovery settles, and the first config backup runs automatically after discovery.
+- Fixed Global Stop so the operator can resume operations from the UI.
+- Fixed Config Compliance so the operator sends the canonical `ntp` and `syslog` keys, picks a target from a selector, saves a standard, and arms an approved job with a YubiKey.
+- Fixed backed-up config viewing so the operator can open config history and diffs from Fleet.
+- Fixed firmware rollouts so active rollouts persist across a browser refresh and the operator picks radios with checkboxes instead of typing IDs.
+- Added a UI-to-API contract check so unmounted API calls and legacy standard keys fail the lint.
+- Exclude routers from radio backup alerts and radio compliance drift evaluation.
+- Fixed firmware rollouts breaking when a CPE roamed to a different AP mid-rollout.
+- Wave selection and claiming now use the live site and live parent AP, so a roamed CPE defers until its new AP succeeds instead of colliding or holding the rollout.
+- A CPE that roams while its update is in flight can now still record its result, and only its new parent AP may run ahead of it at its live site.
+- Manager now reads the connected SM model name from Cambium ePMP AP status reports.
+- Fixed the Wave reader to accept the namespaced `wave-mac:<MAC>` board identity from `identification.mac` when `serialNumber` is absent, as on real Wave-AP-Micro firmware.
+- Fix the Wave export reader to accept real Wave-AP-Micro firmware without a `services` section.
+- Read the role from enabled wireless interfaces only, so a disabled backup radio does not block the read.
+- Extract the Site location from `system.location` when `services.snmpAgent.location` is not present.
+- Manager now reads connected CPEs from Wave-AP-Micro statistics when the AP reports the MAC and management address under `common`.
+- Fixed TLS pin capture and pinned reads for embedded devices that serve a self-signed `CA:TRUE` leaf certificate (such as Cambium ePMP), without weakening pin, validity, or key-strength checks.
+- Normalize Tachyon firmware versions from device reads and approvals so `A.B.C rev D` and `A.B.C.D` match.
+- Support TNA-302, TNA-303L and TNA-303L-65 models, and allow 300 seconds for firmware stage uploads.
+- Resume on a held firmware rollout works again. The button now sends the resume key that the server requires.
+- Firmware waves now update CPEs before APs after roaming and continue after a successful wave. Hardware grants distinguish firmware rollouts from config jobs with the same ID. Manager disables firmware support for unproven Cambium and Wave models and allows five minutes for firmware uploads.
+- Manager resumes audit forwarding without replaying old alerts. Firmware updates reserve the site and hold interrupted rollouts for review after restart.
+- Firmware rollout steps continue after a browser disconnect and retry site leases held by polls or backups.
+- The cutoff stops new flashes and lets active flashes finish. Startup restores held flashes to readback recovery.
+- Pin the Tachyon TNS-100 self-signed v1 RSA-1024 certificate so an admin can approve its TLS trust.
+- Wait for reboot evidence after a Tachyon firmware update before checking its version.
+- Resume site polling after a firmware attempt is held and record the observed and target versions when verification fails.
+- Cancel a rollout to clear its held attempts and allow a new rollout for those devices.
+- Verify and record a replacement Tachyon TLS pin during an armed firmware update.
+- Verify TLS 1.2 SHA-2 RSA signatures on pinned legacy Tachyon certificates.
+- Cancel a failed rollout to allow planning for the next scheduled window.
+- Manager tracks Cambium ePMP CPEs by radio MAC when their IP addresses change.
+- Linked CPEs follow AP site changes unless they have a separate site assignment.
+- Weather Guard clears failed readings and releases rollout claims when weather blocks dispatch. Repeated unavailable readings send a syslog alert.
+- Glass tabs keep a light highlight in dark mode and turn translucent when dragged. Buttons show a soft reflection as the pointer moves over them.
+- Keep Global Stop available while the schedule hour picker is open.
+- Retry after a concurrency preview error reloads the limits without submitting the settings form.
+- Unassigned Cambium ePMP radios join the site in their SNMP `sysLocation` again after a config backup.
+- Show a stable-to-RC firmware target, such as 4.1.3.1 to 4.1.3.2-RC1, as a downgrade in Fleet.
+- Preserve each device’s firmware update cadence after restoring a backup.
+- Fix MCP sign-in over HTTPS: accept the `__Host-session_id` cookie and name a bare `MANAGER_SESSION_COOKIE` by URL scheme.
+- Login rate limits now bucket IPv6 clients by /64 and treat IPv4-mapped addresses as IPv4.
+- After 30 failed logins for one username across all addresses in 15 minutes, Manager delays each login for that username by 1 to 2 seconds and logs `auth.account_brute_force`. The account never locks.
+- Viewers can no longer read device config snapshots or diffs. Only operators and admins can read config content.
+- Manager accepts the `dev-bench` username when `MANAGER_ALLOW_DEV_BENCH_KEY=true`. Manager still rejects it when the flag is off.
+- Rollouts no longer admit Tachyon models without firmware proof. A persisted rollout skips them, so they cannot stop the queue at dispatch.
+- Block scheduled firmware auto-follow when its feed is disabled. Explicit local pins remain available.
+- Make standards drift vendor matching case-insensitive and derive CPE onboarding radio vendors from the device registry.
+- Preserve validated Tachyon `/services/remote_syslog` fields in scrubbed config snapshots so syslog drift evaluation works against stored backups.
+- After a restart, Manager records verified firmware updates and holds the rollout with a reason if an attempt failed, is missing, or lacks verification.
+- Stop lab firmware updates when the remote hardware lock holder stops replying.
+
+### Removed
+- Remove the retired Python service and browser assets. Archive the dashboard renders and graph behavior.
+- Removed the rogue DHCP incident module, API routes, UI panel, and database table because it made assumptions unsupported by target fleet hardware.
+
+### Security
+- Require hardware keys outside dev bench mode and bind config job grants to their job and maintenance window.
+- Harden HTTPS sessions, login limits, and access to device credentials and configuration exports.
+- Restrict automatic CPE onboarding to private and CGNAT addresses. Check the radio protocol before sending credentials during onboarding or post-update re-pin.
+- Limit peer lists and device metadata. Escape control characters in audit syslog.
+- Require a trusted hardware attestation root before registering an arming key.
+- Verify packed X.509 attestation chains and leaf signatures during registration.
+- Scheduled firmware rollouts now bind the server-resolved maintenance window (start and cutoff) into the rollout plan digest and YubiKey arming grants, with at most 24 hours of advance signing.
+- Every firmware device write rechecks Global Stop, the scheduled window, and the bound admin grant before stage and activate; demoting or disabling an admin, revoking a key, or engaging Global Stop revokes all bound grants so resume requires fresh YubiKey arming.
+- Require an existing YubiKey touch to add or revoke a key after setup. Block web revocation of the last active key.
+- Use each admin's own keys for arming. Explain when a scheduled cutoff exceeds the 24-hour limit.
+- Keep the HTTP listener running after transient accept errors and limit slow request bodies and connections per peer.
+
 ## Unreleased
 
 ### Added
