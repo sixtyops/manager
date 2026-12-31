@@ -132,8 +132,15 @@ def test_dev_bench_uploads_only_validated_attempt_acceptance():
     assert upload["with"]["name"] == "bench-acceptance-${{ github.run_id }}-${{ github.run_attempt }}"
     validation_index = next(index for index, step in enumerate(steps)
                             if step.get("name") == "Validate bench acceptance evidence")
-    assert validation_index < upload_index
+    # The controller publishes acceptance before the result, so waiting for the result covers both.
+    wait_index = next(index for index, step in enumerate(steps)
+                      if step.get("name") == "Wait for and report offline memory measurements")
+    assert wait_index < validation_index < upload_index
+    assert not any("if" in step or "continue-on-error" in step for step in steps)
     validation = steps[validation_index]
+    # The runner user must not be able to read /root.
+    assert "Path('/usr/local/libexec/acceptance_contract.py')" in validation["run"]
+    assert "/root" not in validation["run"]
     assert "module.validate(raw)" in validation["run"]
     assert "EXPECTED_REQUEST_ID" in validation["run"]
     assert validation["env"]["EXPECTED_SHA"] == "${{ needs.build.outputs.sha }}"
@@ -166,7 +173,8 @@ def test_dev_bench_uploads_only_validated_attempt_acceptance():
 ])
 def test_dev_bench_reports_only_trusted_offline_memory_results(tmp_path, defect):
     workflow = _workflow(WORKFLOWS / "dev-bench.yml")
-    step = workflow["jobs"]["bench"]["steps"][-1]
+    step = next(step for step in workflow["jobs"]["bench"]["steps"]
+                if step.get("name") == "Wait for and report offline memory measurements")
     assert step["env"]["EXPECTED_SHA"] == "${{ needs.build.outputs.sha }}"
     assert step["env"]["EXPECTED_DIGEST"] == "${{ needs.build.outputs.digest }}"
     assert step["env"]["EXPECTED_REQUEST_ID"] == "${{ github.run_id }}-${{ github.run_attempt }}"
