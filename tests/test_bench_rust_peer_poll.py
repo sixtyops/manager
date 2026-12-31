@@ -144,10 +144,6 @@ def test_rust_peer_poll_dry_run_uses_fake_binary_and_access_files(tmp_path):
         target = repo / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((REPO / relative).read_bytes())
-    cargo_toml = repo / "rust/Cargo.toml"
-    cargo_toml.write_text(cargo_toml.read_text() + "\n[features]\nbench = []\n")
-    main_rs = repo / "rust/src/main.rs"
-    main_rs.write_text(main_rs.read_text() + "\n// __rust-peer-poll feature-gated fixture entrypoint\n")
     (repo / "scripts/bench/run-readonly-bench.sh").chmod(0o755)
     subprocess.run(["git", "add", "scripts", "rust"], cwd=repo, env=base_env, check=True)
     subprocess.run(
