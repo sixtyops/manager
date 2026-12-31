@@ -272,4 +272,65 @@ mod tests {
         assert_eq!(readings.len(), 0);
         Ok(())
     }
+
+    fn switch_policy(floor: Duration, deadline: Duration) -> ReconnectPolicy {
+        ReconnectPolicy {
+            boot_floor: floor,
+            total_deadline: deadline,
+            ..ReconnectPolicy::for_firmware("1.12.9.54736", true)
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_without_uptime_waits_the_floor_then_needs_the_target() -> std::io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let floor = Duration::from_millis(300);
+        let started = Instant::now();
+        let mut first_read = None;
+        let mut readings = [false, false, true].into_iter();
+        let result = wait_for_reconnect(
+            listener.local_addr()?,
+            switch_policy(floor, Duration::from_secs(10)),
+            None,
+            || {
+                first_read.get_or_insert_with(Instant::now);
+                std::future::ready(Ok(Observation::TargetRunning(
+                    readings.next().expect("expected switch read"),
+                )))
+            },
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(readings.len(), 0);
+        assert!(first_read.is_some_and(|read| read.duration_since(started) >= floor));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switch_on_the_old_version_times_out() -> std::io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let result = wait_for_reconnect(
+            listener.local_addr()?,
+            switch_policy(Duration::ZERO, Duration::from_millis(400)),
+            None,
+            || std::future::ready(Ok(Observation::TargetRunning(false))),
+        )
+        .await;
+        assert_eq!(result, Err(()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switch_identity_mismatch_stops_reconnect() -> std::io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let result = wait_for_reconnect(
+            listener.local_addr()?,
+            switch_policy(Duration::ZERO, Duration::from_secs(10)),
+            None,
+            || std::future::ready(Err(ReadError::IdentityMismatch)),
+        )
+        .await;
+        assert_eq!(result, Err(()));
+        Ok(())
+    }
 }

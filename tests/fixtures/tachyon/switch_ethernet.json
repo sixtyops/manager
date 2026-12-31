@@ -1,0 +1,64 @@
+{
+  "ethernet": {
+    "ports": {
+      "eth0": {
+        "autoneg": true,
+        "desc": "",
+        "duplex": "full",
+        "link": true,
+        "mac": "<MAC_REDACTED>",
+        "name": "eth0",
+        "speed": 2500
+      },
+      "eth1": {
+        "autoneg": true,
+        "desc": "",
+        "duplex": "full",
+        "link": true,
+        "mac": "<MAC_REDACTED>",
+        "name": "eth1",
+        "poe_fault": false,
+        "poe_out": true,
+        "speed": 2500
+      },
+      "eth2": {
+        "autoneg": true,
+        "desc": "",
+        "duplex": "full",
+        "link": true,
+        "mac": "<MAC_REDACTED>",
+        "name": "eth2",
+        "poe_fault": false,
+        "poe_out": true,
+        "speed": 2500
+      },
+      "eth3": {
+        "autoneg": true,
+        "desc": "",
+        "duplex": "full",
+        "link": true,
+        "mac": "<MAC_REDACTED>",
+        "name": "eth3",
+        "poe_fault": false,
+        "poe_out": true,
+        "speed": 1000
+      },
+      "eth4": {
+        "autoneg": true,
+        "desc": "",
+        "link": false,
+        "mac": "<MAC_REDACTED>",
+        "name": "eth4",
+        "poe_fault": false,
+        "poe_out": false
+      },
+      "eth5": {
+        "autoneg": false,
+        "desc": "",
+        "link": false,
+        "mac": "<MAC_REDACTED>",
+        "name": "eth5"
+      }
+    }
+  }
+}

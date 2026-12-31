@@ -1,6 +1,6 @@
 //! Pinned HTTPS firmware operations for Tachyon devices.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use futures_util::StreamExt;
 use reqwest::{
@@ -15,7 +15,9 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
-use crate::read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadError, Target};
+use crate::read_contract::{
+    Credential, ExpectedIdentity, Fingerprint, PortSample, ReadError, Target,
+};
 
 use super::{normalize_firmux, read_session, tls};
 
@@ -140,23 +142,7 @@ impl Session {
     ///
     /// Returns a safe read error if the request, response, or deadline fails.
     pub async fn bootbank(&self) -> Result<BootBank, ReadError> {
-        let response = timeout_at(
-            self.deadline,
-            self.client
-                .get(format!("{}/cgi.lua/bootbank", self.base))
-                .header(COOKIE, self.cookie.clone())
-                .send(),
-        )
-        .await
-        .map_err(|_| ReadError::Deadline)?
-        .map_err(|_| ReadError::Transport)?;
-        let status = response.status();
-        let body = timeout_at(self.deadline, bounded(response, MAX_REPLY))
-            .await
-            .map_err(|_| ReadError::Deadline)??;
-        if status != StatusCode::OK {
-            return Err(ReadError::InvalidResponse);
-        }
+        let body = self.get("/cgi.lua/bootbank").await?;
         let banks: BootBank =
             serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
         Ok(normalize_banks(banks))
@@ -168,10 +154,28 @@ impl Session {
     ///
     /// Returns a safe read error if the request, response, JSON object, or deadline fails.
     pub async fn read_config(&self) -> Result<Map<String, Value>, ReadError> {
+        let body = self.get("/cgi.lua/config").await?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
+        value.as_object().cloned().ok_or(ReadError::InvalidResponse)
+    }
+
+    /// Read the link state and byte counters of every physical switch port.
+    ///
+    /// # Errors
+    ///
+    /// Returns a safe read error if a request or the deadline fails, or if
+    /// any physical port lacks a link state or wired byte counters.
+    pub async fn port_telemetry(&self) -> Result<BTreeMap<String, PortSample>, ReadError> {
+        let ethernet = self.get("/cgi.lua/status?type=ethernet").await?;
+        let interfaces = self.get("/cgi.lua/status?type=interfaces").await?;
+        parse_port_telemetry(&ethernet, &interfaces)
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, ReadError> {
         let response = timeout_at(
             self.deadline,
             self.client
-                .get(format!("{}/cgi.lua/config", self.base))
+                .get(format!("{}{path}", self.base))
                 .header(COOKIE, self.cookie.clone())
                 .send(),
         )
@@ -185,8 +189,7 @@ impl Session {
         if status != StatusCode::OK {
             return Err(ReadError::InvalidResponse);
         }
-        let value: Value = serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
-        value.as_object().cloned().ok_or(ReadError::InvalidResponse)
+        Ok(body)
     }
 
     async fn post_json(&self, path: &str, body: &'static [u8]) -> Result<Vec<u8>, ReadError> {
@@ -211,6 +214,75 @@ impl Session {
         }
         Ok(body)
     }
+}
+
+#[derive(Deserialize)]
+struct EthernetStatus {
+    ethernet: Ethernet,
+}
+
+#[derive(Deserialize)]
+struct Ethernet {
+    ports: BTreeMap<String, EthernetPort>,
+}
+
+#[derive(Deserialize)]
+struct EthernetPort {
+    link: bool,
+}
+
+#[derive(Deserialize)]
+struct InterfaceStatus {
+    interfaces: BTreeMap<String, Interface>,
+}
+
+#[derive(Deserialize)]
+struct Interface {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+}
+
+/// Join `status?type=ethernet` link states with the `status?type=interfaces`
+/// counters of the same wired port. Bridges, VLANs and loopback are not
+/// physical ports and are ignored. An empty port list, a port without a
+/// link state, or a port without wired byte counters fails closed.
+pub(crate) fn parse_port_telemetry(
+    ethernet: &[u8],
+    interfaces: &[u8],
+) -> Result<BTreeMap<String, PortSample>, ReadError> {
+    let ethernet: EthernetStatus =
+        serde_json::from_slice(ethernet).map_err(|_| ReadError::InvalidResponse)?;
+    let mut interfaces: InterfaceStatus =
+        serde_json::from_slice(interfaces).map_err(|_| ReadError::InvalidResponse)?;
+    if ethernet.ethernet.ports.is_empty() {
+        return Err(ReadError::InvalidResponse);
+    }
+    ethernet
+        .ethernet
+        .ports
+        .into_iter()
+        .map(|(name, port)| {
+            let counters = interfaces
+                .interfaces
+                .remove(&name)
+                .filter(|interface| interface.kind.as_deref() == Some("wired"));
+            let (Some(rx_bytes), Some(tx_bytes)) = counters.map_or((None, None), |interface| {
+                (interface.rx_bytes, interface.tx_bytes)
+            }) else {
+                return Err(ReadError::InvalidResponse);
+            };
+            Ok((
+                name,
+                PortSample {
+                    link: port.link,
+                    rx_bytes,
+                    tx_bytes,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn normalize_banks(mut banks: BootBank) -> BootBank {
@@ -248,7 +320,93 @@ fn has_error(body: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BootBank, has_error, normalize_banks};
+    use super::{BootBank, has_error, normalize_banks, parse_port_telemetry};
+    use crate::read_contract::{PortSample, ReadError};
+
+    const ETHERNET: &[u8] =
+        include_bytes!("../../../../tests/fixtures/tachyon/switch_ethernet.json");
+    const SAMPLE1: &[u8] =
+        include_bytes!("../../../../tests/fixtures/tachyon/switch_interfaces_sample1.json");
+    const SAMPLE2: &[u8] =
+        include_bytes!("../../../../tests/fixtures/tachyon/switch_interfaces_sample2.json");
+
+    #[test]
+    fn live_capture_parses_six_physical_ports_without_bridges() {
+        let ports = parse_port_telemetry(ETHERNET, SAMPLE1).unwrap();
+        assert_eq!(
+            ports.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["eth0", "eth1", "eth2", "eth3", "eth4", "eth5"]
+        );
+        let up: Vec<_> = ports
+            .iter()
+            .filter(|(_, port)| port.link)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(up, ["eth0", "eth1", "eth2", "eth3"]);
+        assert_eq!(
+            ports["eth0"],
+            PortSample {
+                link: true,
+                rx_bytes: 2_569_473_050,
+                tx_bytes: 3_917_714_609,
+            }
+        );
+    }
+
+    #[test]
+    fn live_samples_show_bidirectional_traffic_only_on_linked_ports() {
+        let first = parse_port_telemetry(ETHERNET, SAMPLE1).unwrap();
+        let second = parse_port_telemetry(ETHERNET, SAMPLE2).unwrap();
+        for (name, port) in &first {
+            let later = second[name];
+            let both = later.rx_bytes > port.rx_bytes && later.tx_bytes > port.tx_bytes;
+            assert_eq!(both, port.link, "{name}");
+        }
+    }
+
+    #[test]
+    fn missing_or_malformed_port_telemetry_fails_closed() {
+        let ethernet = |body: &str| format!(r#"{{"ethernet":{{"ports":{body}}}}}"#);
+        let wired = r#"{"interfaces":{"eth0":{"type":"wired","rx_bytes":1,"tx_bytes":2}}}"#;
+        for (ethernet, interfaces) in [
+            (ethernet("{}"), wired.to_owned()),
+            (ethernet(r#"{"eth0":{"name":"eth0"}}"#), wired.to_owned()),
+            (ethernet(r#"{"eth0":{"link":"up"}}"#), wired.to_owned()),
+            (
+                ethernet(r#"{"eth0":{"link":true}}"#),
+                r#"{"interfaces":{}}"#.to_owned(),
+            ),
+            (
+                ethernet(r#"{"eth0":{"link":true}}"#),
+                r#"{"interfaces":{"eth0":{"rx_bytes":1,"tx_bytes":2}}}"#.to_owned(),
+            ),
+            (
+                ethernet(r#"{"eth0":{"link":true}}"#),
+                r#"{"interfaces":{"eth0":{"type":"wired","rx_bytes":1}}}"#.to_owned(),
+            ),
+            (
+                ethernet(r#"{"eth0":{"link":true}}"#),
+                r#"{"interfaces":{"eth0":{"type":"wired","rx_bytes":-1,"tx_bytes":2}}}"#.to_owned(),
+            ),
+            ("[]".to_owned(), wired.to_owned()),
+            (ethernet(r#"{"eth0":{"link":true}}"#), "not-json".to_owned()),
+        ] {
+            assert!(
+                matches!(
+                    parse_port_telemetry(ethernet.as_bytes(), interfaces.as_bytes()),
+                    Err(ReadError::InvalidResponse)
+                ),
+                "{ethernet} {interfaces}"
+            );
+        }
+        assert!(
+            parse_port_telemetry(
+                ethernet(r#"{"eth0":{"link":false}}"#).as_bytes(),
+                wired.as_bytes()
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn bootbank_read_parses_both_firmware_banks() {

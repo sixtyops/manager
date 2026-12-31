@@ -1,0 +1,243 @@
+{
+  "interfaces": {
+    "br-wan": {
+      "disabled": false,
+      "if_index": 16,
+      "ip6_address": [
+        "fe80::<IID_REDACTED>/64"
+      ],
+      "ip_address": [],
+      "mac_address": "<MAC_REDACTED>",
+      "mtu": 9018,
+      "routes": [],
+      "routes6": [
+        "fe80::/64"
+      ],
+      "rx_bytes": 725874287,
+      "rx_drop": 5009,
+      "rx_errors": 0,
+      "rx_packets": 4227186,
+      "tx_bytes": 732606736,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 1919442,
+      "wrap": "wan"
+    },
+    "br-wan.12": {
+      "disabled": false,
+      "gateway": "192.0.2.1",
+      "if_index": 17,
+      "ip6_address": [
+        "fe80::<IID_REDACTED>/64"
+      ],
+      "ip_address": [
+        "192.0.2.3/24"
+      ],
+      "mac_address": "<MAC_REDACTED>",
+      "manage": "wan",
+      "mtu": 1500,
+      "routes": [
+        "192.0.2.0/24"
+      ],
+      "routes6": [
+        "fe80::/64"
+      ],
+      "rx_bytes": 603962757,
+      "rx_drop": 5009,
+      "rx_errors": 0,
+      "rx_packets": 3381375,
+      "tx_bytes": 720644830,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 1833591
+    },
+    "eth0": {
+      "disabled": false,
+      "if_index": 13,
+      "ip6_address": [
+        "fe80::<IID_REDACTED>/64"
+      ],
+      "ip_address": [],
+      "mac_address": "<MAC_REDACTED>",
+      "mtu": 9018,
+      "options": {
+        "desc": ""
+      },
+      "routes": [],
+      "routes6": [
+        "fe80::/64"
+      ],
+      "rx_bytes": 2569473050,
+      "rx_drop": 1,
+      "rx_errors": 0,
+      "rx_packets": 10939481,
+      "tx_bytes": 3917714609,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 10321826,
+      "type": "wired",
+      "zone": "wan"
+    },
+    "eth1": {
+      "disabled": false,
+      "if_index": 12,
+      "ip6_address": [
+        "fe80::<IID_REDACTED>/64"
+      ],
+      "ip_address": [],
+      "mac_address": "<MAC_REDACTED>",
+      "mtu": 9018,
+      "options": {
+        "desc": "",
+        "poe_out": true
+      },
+      "routes": [],
+      "routes6": [
+        "fe80::/64"
+      ],
+      "rx_bytes": 2592134313,
+      "rx_drop": 0,
+      "rx_errors": 0,
+      "rx_packets": 6813389,
+      "tx_bytes": 1550085903,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 7737278,
+      "type": "wired",
+      "zone": "wan"
+    },
+    "eth2": {
+      "disabled": false,
+      "if_index": 11,
+      "ip6_address": [
+        "fe80::<IID_REDACTED>/64"
+      ],
+      "ip_address": [],
+      "mac_address": "<MAC_REDACTED>",
+      "mtu": 9018,
+      "options": {
+        "desc": "",
+        "poe_out": true
+      },
+      "routes": [],
+      "routes6": [
+        "fe80::/64"
+      ],
+      "rx_bytes": 211025302,
+      "rx_drop": 0,
+      "rx_errors": 0,
+      "rx_packets": 499284,
+      "tx_bytes": 499590185,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 2263418,
+      "type": "wired",
+      "zone": "wan"
+    },
+    "eth3": {
+      "disabled": false,
+      "if_index": 10,
+      "ip6_address": [
+        "fe80::<IID_REDACTED>/64"
+      ],
+      "ip_address": [],
+      "mac_address": "<MAC_REDACTED>",
+      "mtu": 9018,
+      "options": {
+        "desc": "",
+        "poe_out": true
+      },
+      "routes": [],
+      "routes6": [
+        "fe80::/64"
+      ],
+      "rx_bytes": 289900624,
+      "rx_drop": 0,
+      "rx_errors": 5601,
+      "rx_packets": 515228,
+      "tx_bytes": 570761619,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 1940087,
+      "type": "wired",
+      "zone": "wan"
+    },
+    "eth4": {
+      "disabled": false,
+      "if_index": 9,
+      "ip6_address": [
+        "fe80::<IID_REDACTED>/64"
+      ],
+      "ip_address": [],
+      "mac_address": "<MAC_REDACTED>",
+      "mtu": 9018,
+      "options": {
+        "desc": "",
+        "poe_out": false
+      },
+      "routes": [],
+      "routes6": [
+        "fe80::/64"
+      ],
+      "rx_bytes": 0,
+      "rx_drop": 0,
+      "rx_errors": 0,
+      "rx_packets": 0,
+      "tx_bytes": 46656717,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 306500,
+      "type": "wired",
+      "zone": "wan"
+    },
+    "eth5": {
+      "disabled": false,
+      "if_index": 8,
+      "ip6_address": [
+        "fe80::<IID_REDACTED>/64"
+      ],
+      "ip_address": [],
+      "mac_address": "<MAC_REDACTED>",
+      "mtu": 9018,
+      "options": {
+        "desc": ""
+      },
+      "routes": [],
+      "routes6": [
+        "fe80::/64"
+      ],
+      "rx_bytes": 0,
+      "rx_drop": 0,
+      "rx_errors": 0,
+      "rx_packets": 0,
+      "tx_bytes": 816638185,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 4601945,
+      "type": "wired",
+      "zone": "wan"
+    },
+    "lo": {
+      "disabled": false,
+      "if_index": 1,
+      "ip6_address": [
+        "::1/128"
+      ],
+      "ip_address": [
+        "127.0.0.1/8"
+      ],
+      "mac_address": "<MAC_REDACTED>",
+      "mtu": 65536,
+      "routes": [],
+      "routes6": [],
+      "rx_bytes": 0,
+      "rx_drop": 0,
+      "rx_errors": 0,
+      "rx_packets": 0,
+      "tx_bytes": 0,
+      "tx_drop": 0,
+      "tx_errors": 0,
+      "tx_packets": 0
+    }
+  }
+}

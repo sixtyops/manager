@@ -330,6 +330,25 @@ mod tests {
     }
 
     #[test]
+    fn tns_100_dispatch_needs_the_bench_until_promoted() {
+        let versions = Versions {
+            model: "TNS-100",
+            starting: "1.12.8.54729",
+            target: "1.12.9.54736",
+            digest: "",
+        };
+        assert!(!model_proven("tachyon", "TNS-100"));
+        assert!(!protocol_allowed("tachyon", versions, false));
+        assert!(protocol_allowed("tachyon", versions, true));
+        // Production radio regression: proven radios keep production dispatch.
+        let radio = Versions {
+            model: "TNA-301",
+            ..versions
+        };
+        assert!(protocol_allowed("tachyon", radio, false));
+    }
+
+    #[test]
     fn model_proof_matches_the_registry_for_every_model() {
         for spec in crate::devices::registry::SUPPORTED_MODELS {
             assert_eq!(

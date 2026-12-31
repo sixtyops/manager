@@ -78,6 +78,15 @@ pub struct Identity {
     pub peers: Option<Vec<AssociatedPeer>>,
 }
 
+/// One physical port read for post-update switch and router health checks.
+/// Byte counters are cumulative since the device booted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortSample {
+    pub link: bool,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AssociatedPeer {
     pub mac: String,

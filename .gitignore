@@ -22,7 +22,7 @@ build/
 Thumbs.db
 
 # Firmware files (too large for git)
-firmware/
+/firmware/
 data/
 
 # Runtime directories
