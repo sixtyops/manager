@@ -125,23 +125,10 @@ Use an assigned worktree when the task provides one.
 
 ## Octopus collaborators
 
-Follow the [octopus workflow](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md),
-[collaborators](https://github.com/isolson/agentic-processes/blob/master/docs/collaborators.md)
-and the [operations SOP](docs/peer-operations-sop.md). Several collaborators
-work one epic. Nobody directs anyone. `agentd` is the only PR scheduler. Do
-not create wake jobs or delegate work.
-
-Name your agent `collab: <area> #<epic> manager`. Claim one sub-issue: one
-issue, one PR, one agent. Record it in the epic body under `## Collaborators`
-as `- <agent short id> | #<sub-issue> | <files or area>`. Edit only your own
-lines. Do the investigation, design, implementation, tests, PR, review fixes
-and delivery checks yourself. The epic body (Collaborators, Interfaces,
-Decisions, Progress) is the shared state. Commit durable rules to the
-repository. Do not use agent memory.
-
-Before parallel edits, record file boundaries and one boundary test in the
-epic. Each collaborator needs its own sub-issue, worktree and PR. If files
-overlap or the boundary is unclear, one collaborator does the work.
+Follow the [octopus workflow](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md), [collaborators](https://github.com/isolson/agentic-processes/blob/master/docs/collaborators.md) and [operations SOP](docs/peer-operations-sop.md). Peers share an epic. Only `agentd` schedules PRs. Never direct peers, create wakes or delegate.
+Name yourself `collab: <area> #<epic> manager`. Claim one sub-issue, worktree and PR. Record `- <agent short id> | #<sub-issue> | <files or area>` under `## Collaborators`. Edit only your lines. Own investigation through delivery checks, including design, implementation, tests and review fixes.
+Share state in the epic body (Collaborators, Interfaces, Decisions, Progress). Commit durable rules. Never use agent memory.
+Record file boundaries and one boundary test before parallel edits. One peer handles overlapping or unclear boundaries.
 
 Finish active fixes first. Prioritize system functionality over website work.
 Preserve locks, budgets, cooldowns and round limits. Queue work at capacity.
@@ -157,9 +144,7 @@ reviewers. Start completion messages with `DONE from <id> (<title>):`.
 - Turn big goals into epics. List small slices in dependency order in the epic.
   Give each slice one issue and one PR. Never add `agent:ready` to an epic.
 - Split engine changes before build when they touch more than one rollout core boundary or exceed about 300 lines of engine code.
-- For each engine slice, use the [documentation models](#models) for a one-page
-  design note. List every write boundary, state and fail-closed rule. Use only
-  Manager's data and direct device APIs. Send one narrow open design question
+- For each engine slice, use the [documentation models](#models) for a one-page design note in the issue. List every write boundary, state and fail-closed rule. Use only Manager's data and direct device APIs. Send one narrow open design question
   to the advisor at medium reasoning. Ask the reviewer to check the code
   against the note.
 - Require the first review to list every finding at once and mark each one
@@ -302,3 +287,9 @@ Test command: operator runs scripts/bench/run-readonly-bench.sh <full-commit-sha
 Evidence location: ~/.local/state/sixtyops-bench/*.summary.txt
 Link: https://github.com/isolson/personal-processes/blob/main/docs/real-target-labs.md
 PR line: Bench: <SHA> | <target> | <versions> | <path or scenario> | PASS | <log link>
+
+## Internal documentation
+
+Default to no new internal prose. Read code, callers and tests. Encode rules in code, tests or config. Track goals, plans and progress in issues.
+
+When behavior changes, update only the affected user guides, documented outcomes and contracts. Preserve safety, recovery and consumer instructions for readers without source access.

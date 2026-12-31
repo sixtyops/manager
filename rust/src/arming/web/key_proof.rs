@@ -6,7 +6,10 @@ use sqlx::{Row, SqliteConnection};
 use url::Url;
 
 use super::{Verify, Web, random_challenge, user_id, verify_assertion};
-use crate::auth::{Admin, AuthError};
+use crate::{
+    arming::{BACKUP_ELIGIBLE, require_hardware_key},
+    auth::{Admin, AuthError},
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
@@ -32,11 +35,20 @@ pub(super) async fn key_challenge(
     Json(operation): Json<KeyOperation>,
 ) -> Result<Json<serde_json::Value>, AuthError> {
     let uid = user_id(&web.pool, admin.username()).await?;
+    let mut conn = web.pool.acquire().await?;
+    let hardware_required = require_hardware_key(&mut conn).await?;
     let credentials: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT credential_id FROM hardware_keys WHERE revoked_at IS NULL AND dev_bench_key=0 ORDER BY id",
+        "SELECT k.credential_id FROM hardware_keys k \
+         JOIN users u ON u.id = k.user_id \
+         WHERE k.revoked_at IS NULL AND k.dev_bench_key=0 \
+           AND u.enabled=1 AND u.role='admin' \
+           AND (NOT ? OR k.hardware_attested=1) \
+         ORDER BY k.id",
     )
-    .fetch_all(&web.pool)
+    .bind(hardware_required)
+    .fetch_all(&mut *conn)
     .await?;
+    drop(conn);
     if credentials.is_empty() {
         return Err(AuthError::ArmingKeyProofRequired);
     }
@@ -60,10 +72,25 @@ pub(super) async fn key_challenge(
     })))
 }
 
-pub(super) async fn active_key_count(tx: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+// Losing the last eligible signer requires recovery, even if the owner changes role.
+pub(super) async fn has_enrolled_key(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT count(*) FROM hardware_keys WHERE revoked_at IS NULL AND dev_bench_key=0",
+        "SELECT EXISTS(SELECT 1 FROM hardware_keys WHERE revoked_at IS NULL AND dev_bench_key=0)",
     )
+    .fetch_one(conn)
+    .await
+}
+
+pub(super) async fn active_key_count(tx: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    let hardware_required = require_hardware_key(tx).await?;
+    sqlx::query_scalar(
+        "SELECT count(*) FROM hardware_keys k \
+         JOIN users u ON u.id = k.user_id \
+         WHERE k.revoked_at IS NULL AND k.dev_bench_key=0 \
+           AND u.enabled=1 AND u.role='admin' \
+           AND (NOT ? OR k.hardware_attested=1)",
+    )
+    .bind(hardware_required)
     .fetch_one(tx)
     .await
 }
@@ -82,34 +109,50 @@ pub(super) async fn authorize_key_change(
             .map_err(|_| AuthError::ArmingKeyProofRequired)
     };
     let credential = decode(&input.credential_id)?;
+    let hardware_required = require_hardware_key(tx).await?;
     let row = sqlx::query(
         "SELECT c.challenge,k.id,k.public_key_sec1,k.sign_count \
-         FROM arming_challenges c JOIN hardware_keys k ON k.credential_id=? \
+         FROM arming_challenges c \
+         JOIN hardware_keys k ON k.credential_id=? \
+         JOIN users u ON u.id = k.user_id \
          WHERE c.id=? AND c.user_id=? AND c.purpose='register' AND c.window_key=? \
            AND c.used_at IS NULL AND c.expires_at>unixepoch() \
-           AND k.revoked_at IS NULL AND k.dev_bench_key=0",
+           AND k.revoked_at IS NULL AND k.dev_bench_key=0 \
+           AND u.enabled=1 AND u.role='admin' \
+           AND (NOT ? OR k.hardware_attested=1)",
     )
     .bind(credential)
     .bind(input.challenge_id)
     .bind(uid)
     .bind(operation.scope())
+    .bind(hardware_required)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(AuthError::ArmingKeyProofRequired)?;
     let challenge: Vec<u8> = row.try_get("challenge")?;
     let public_key: Vec<u8> = row.try_get("public_key_sec1")?;
+    let auth_data = decode(&input.authenticator_data)?;
+    if hardware_required
+        && auth_data
+            .get(32)
+            .is_none_or(|flags| flags & BACKUP_ELIGIBLE != 0)
+    {
+        return Err(AuthError::ArmingKeyProofRequired);
+    }
+    let stored_count: i64 = row.try_get("sign_count")?;
     let count = verify_assertion(
         origin,
         &challenge,
         &decode(&input.client_data_json)?,
-        &decode(&input.authenticator_data)?,
+        &auth_data,
         &decode(&input.signature)?,
         &public_key,
-        row.try_get("sign_count")?,
+        stored_count,
     )
     .map_err(|_| AuthError::ArmingKeyProofRequired)?;
     let used = sqlx::query(
-        "UPDATE arming_challenges SET used_at=unixepoch() WHERE id=? AND expires_at>unixepoch()",
+        "UPDATE arming_challenges SET used_at=unixepoch() \
+         WHERE id=? AND used_at IS NULL AND expires_at>unixepoch()",
     )
     .bind(input.challenge_id)
     .execute(&mut *tx)
@@ -117,10 +160,16 @@ pub(super) async fn authorize_key_change(
     if used.rows_affected() != 1 {
         return Err(AuthError::ArmingKeyProofRequired);
     }
-    sqlx::query("UPDATE hardware_keys SET sign_count=? WHERE id=?")
-        .bind(count)
-        .bind(row.try_get::<i64, _>("id")?)
-        .execute(tx)
-        .await?;
+    let updated = sqlx::query(
+        "UPDATE hardware_keys SET sign_count=? WHERE id=? AND sign_count=? AND revoked_at IS NULL",
+    )
+    .bind(count)
+    .bind(row.try_get::<i64, _>("id")?)
+    .bind(stored_count)
+    .execute(tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(AuthError::ArmingKeyProofRequired);
+    }
     Ok(())
 }

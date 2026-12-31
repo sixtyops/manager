@@ -422,6 +422,26 @@ async fn operator_can_edit_metadata_but_cannot_create_delete_or_rotate_credentia
             .unwrap(),
         id
     );
+
+    let mut readdress = device(site_id);
+    readdress.ip = [192, 0, 2, 99].into();
+    readdress.username = None;
+    readdress.password = None;
+    assert!(matches!(
+        inventory
+            .change(&actor, Change::SaveDevice(Some(id), readdress))
+            .await,
+        Err(InventoryError::Forbidden)
+    ));
+
+    let mut metadata_target = device(site_id);
+    metadata_target.ip = [169, 254, 169, 254].into();
+    assert!(matches!(
+        inventory
+            .change(&admin, Change::SaveDevice(None, metadata_target))
+            .await,
+        Err(InventoryError::Input)
+    ));
 }
 
 #[tokio::test]

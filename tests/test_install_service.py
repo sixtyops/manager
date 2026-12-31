@@ -1,5 +1,6 @@
-"""Render only the installer's service heredoc, without running the installer."""
+"""Check installer paths and render the service without running installation steps."""
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -8,7 +9,43 @@ import pytest
 
 
 INSTALLER = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
-CONTROLS = ("NoNewPrivileges", "PrivateTmp")
+CONTROLS = (
+    "NoNewPrivileges",
+    "PrivateTmp",
+    "ProtectHome",
+    "ProtectKernelTunables",
+    "ProtectKernelModules",
+    "ProtectControlGroups",
+    "RestrictSUIDSGID",
+    "LockPersonality",
+)
+
+
+@pytest.mark.parametrize(
+    "install_dir, allowed",
+    [
+        ("/home", False),
+        ("/home/user/app", False),
+        ("/srv/../home/app", False),
+        ("/root/app", False),
+        ("/run/user/1000/app", False),
+        ("/homebrew/app", True),
+    ],
+)
+def test_install_path_respects_protect_home(install_dir, allowed):
+    validation, marker, _ = INSTALLER.read_text().partition("# Check for root/sudo")
+    assert marker
+    result = subprocess.run(
+        ["/bin/bash", "-c", validation],
+        env={"PATH": os.environ["PATH"], "SIXTYOPS_INSTALL_DIR": install_dir},
+        capture_output=True,
+        text=True,
+    )
+    if allowed:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1
+        assert "ProtectHome" in result.stderr
 
 
 def _extract_service(source):
@@ -132,7 +169,10 @@ def test_installer_bash_syntax_without_execution():
 
 def test_installer_uses_rust_compose_and_loopback_healthcheck():
     source = INSTALLER.read_text()
+    assert "set -euo pipefail" in source
     assert 'COMPOSE="docker compose -f docker-compose.yml"' in source
     assert "http://127.0.0.1:8000/healthz" in source
+    assert "GIT_ASKPASS" in source
+    assert "oauth2:${SIXTYOPS_GH_TOKEN}@" not in source
     assert "nginx" not in source
     assert "certbot" not in source

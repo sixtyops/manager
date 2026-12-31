@@ -34,6 +34,18 @@ firmware/*.gz
 .DS_Store
 *.log
 .env
+.env.*
+
+# Runtime state, secrets, and non-build directories
+data/
+keys/
+*.db
+*.db-*
+*.key
+*.pem
+dev-host/
+.github/
+tests/
 
 web/node_modules/
 web/.svelte-kit/

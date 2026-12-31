@@ -32,6 +32,8 @@ def test_manager_has_requested_resource_limits(compose_doc):
     service = compose_doc["services"]["sixtyops-mgmt"]
     assert service["mem_limit"] == "2g"
     assert service["cpus"] == "2.0"
+    assert service["pids_limit"] == 256
+    assert service["tmpfs"] == ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
 
 
 def test_manager_environment_exposes_v2_settings(compose_doc):
@@ -59,6 +61,9 @@ def test_image_runs_as_non_root_user():
     dockerfile = DOCKERFILE_PATH.read_text()
     assert "USER 10001:10001" in dockerfile
     assert "ENTRYPOINT [\"/usr/local/bin/sixtyops-manager\"]" in dockerfile
+    assert "-m 0700 /app/data /app/keys" in dockerfile
+    from_lines = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
+    assert from_lines and all("@sha256:" in line for line in from_lines)
 
 
 def test_docker_build_sources_exist_in_the_build_context():
@@ -72,6 +77,23 @@ def test_docker_build_sources_exist_in_the_build_context():
     assert "static/favicon.svg" not in ignored
     assert "web/src/routes/console.css" not in ignored
     assert "web/src/routes/+page.svelte" not in ignored
+    assert "data/" in ignored
+    assert "keys/" in ignored
     assert dockerfile.index("RUN npm run build") < dockerfile.index("cargo build")
     assert "COPY --from=console /src/web/build ./web/build" in dockerfile
     assert "MANAGER_KEY_DIR" not in dockerfile
+
+
+def test_website_deploy_and_cloudfront_security_headers():
+    workflow = (ROOT / ".github/workflows/deploy-website.yml").read_text()
+    assert '--exclude "infra.yml"' in workflow
+    assert "runs-on: ubuntu-latest" in workflow
+    assert "persist-credentials: false" in workflow
+    assert "${{ vars." not in workflow.split("run: |", 1)[1].split("- name: Invalidate", 1)[0]
+
+    infra = (ROOT / "website/infra.yml").read_text()
+    assert "AWS::CloudFront::ResponseHeadersPolicy" in infra
+    assert "ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy" in infra
+    assert "FrameOption: DENY" in infra
+    assert "StrictTransportSecurity:" in infra
+    assert "ContentSecurityPolicy:" in infra

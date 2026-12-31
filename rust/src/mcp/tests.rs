@@ -161,7 +161,10 @@ async fn start_mock_inner(
 }
 
 fn cookie_client(base: &str) -> ManagerClient {
-    ManagerClient::new(base, Auth::Cookie(format!("session_id={SESSION_SECRET}")))
+    ManagerClient::new(
+        base,
+        Auth::Cookie(format!("session_id={SESSION_SECRET}").into()),
+    )
 }
 
 fn login_client(base: &str) -> ManagerClient {
@@ -169,7 +172,7 @@ fn login_client(base: &str) -> ManagerClient {
         base,
         Auth::Login {
             username: USERNAME.to_owned(),
-            password: PASSWORD.to_owned(),
+            password: PASSWORD.to_owned().into(),
             session: Mutex::new(None),
         },
     )

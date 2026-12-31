@@ -14,8 +14,9 @@ use sqlx::SqlitePool;
 use url::{Origin, Url};
 
 use super::{
-    Admin, AuthError, AuthService, InventoryActor, Login, NewUser, SESSION_TTL, Setup,
-    authenticate,
+    Admin, AdminSession, AuthError, AuthService, InventoryActor, Login, NewUser, SESSION_TTL,
+    Setup, password,
+    session::authenticate_hash,
     settings::{Patch, Settings, SettingsService},
 };
 
@@ -96,8 +97,11 @@ async fn require_admin(
     next: Next,
 ) -> Result<Response, AuthError> {
     let mut conn = web.auth.db.acquire().await?;
-    let user = authenticate(&mut conn, session(req.headers(), web.secure), true).await?;
+    let token = session(req.headers(), web.secure).ok_or(AuthError::Unauthenticated)?;
+    let token_hash = password::digest(token);
+    let user = authenticate_hash(&mut conn, &token_hash, true).await?;
     drop(conn);
+    req.extensions_mut().insert(AdminSession(token_hash));
     req.extensions_mut().insert(Admin::new(user.username)?);
     Ok(next.run(req).await)
 }
@@ -173,11 +177,15 @@ async fn protect(State(web): State<Web>, req: Request, next: Next) -> Response {
 }
 
 fn matches_origin(headers: &HeaderMap, expected: &Origin) -> bool {
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        return origin.as_bytes() == expected.ascii_serialization().as_bytes();
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        return origins.next().is_none()
+            && origin.as_bytes() == expected.ascii_serialization().as_bytes();
     }
-    headers
-        .get(header::REFERER)
+    let mut referers = headers.get_all(header::REFERER).iter();
+    referers
+        .next()
+        .filter(|_| referers.next().is_none())
         .and_then(|referer| Url::parse(referer.to_str().ok()?).ok())
         .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.origin() == *expected)
 }
@@ -660,6 +668,11 @@ mod tests {
             HeaderValue::from_static("https://manager.example:8443"),
         );
         assert!(matches_origin(&headers, &origin));
+        headers.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://untrusted.example"),
+        );
+        assert!(!matches_origin(&headers, &origin));
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 mod limits;
 mod password;
+mod session;
 mod settings;
 mod socket;
 pub(crate) mod users;
@@ -19,15 +20,14 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, broadcast};
 
 use limits::Limits;
+pub(crate) use session::AdminSession;
+use session::authenticate;
 pub(crate) use settings::{parse_slack_webhook, slack_webhook};
 pub(crate) use socket::SocketSession;
 pub(crate) use web::{Submission, router, standards};
 
 const SESSION_TTL: i64 = 86_400;
 const EXPIRED_SESSION_BATCH: i64 = 100;
-const ACTIVE_USER: &str = "SELECT u.id, u.username, u.role, u.enabled
-    FROM sessions s JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > unixepoch() AND u.enabled";
 const INSERT_USER: &str = "INSERT INTO users (username, password_hash, role)
     VALUES (?, ?, ?) ON CONFLICT (username) DO NOTHING RETURNING id, username, role, enabled";
 
@@ -363,23 +363,6 @@ fn is_generic_username(username: &str) -> bool {
             | "system"
             | "test"
     )
-}
-
-async fn authenticate(
-    conn: &mut SqliteConnection,
-    token: Option<&str>,
-    admin: bool,
-) -> Result<User, AuthError> {
-    let token = token.ok_or(AuthError::Unauthenticated)?;
-    let user: User = sqlx::query_as(ACTIVE_USER)
-        .bind(password::digest(token).as_slice())
-        .fetch_optional(conn)
-        .await?
-        .ok_or(AuthError::Unauthenticated)?;
-    if admin && user.role != Role::Admin {
-        return Err(AuthError::Forbidden);
-    }
-    Ok(user)
 }
 
 fn valid_username(name: &str) -> bool {

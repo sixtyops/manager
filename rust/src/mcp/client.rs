@@ -4,17 +4,18 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 pub(crate) const REDACTED: &str = "[redacted]";
 
 /// How this server authenticates to Manager. Secrets live here only and
 /// never travel through MCP tool arguments.
 pub(crate) enum Auth {
-    Cookie(String),
+    Cookie(Zeroizing<String>),
     Login {
         username: String,
-        password: String,
-        session: Mutex<Option<String>>,
+        password: Zeroizing<String>,
+        session: Mutex<Option<Zeroizing<String>>>,
     },
     None,
 }
@@ -22,12 +23,12 @@ pub(crate) enum Auth {
 impl Auth {
     fn secrets(&self) -> Vec<String> {
         let mut secrets = match self {
-            Self::Cookie(cookie) => vec![cookie.clone(), cookie_pair(cookie)],
-            Self::Login { password, .. } => vec![password.clone()],
+            Self::Cookie(cookie) => vec![cookie.as_str().to_owned(), cookie_pair(cookie)],
+            Self::Login { password, .. } => vec![password.as_str().to_owned()],
             Self::None => Vec::new(),
         };
         if let Some(cookie) = self.current_cookie() {
-            secrets.push(cookie.clone());
+            secrets.push(cookie.as_str().to_owned());
             secrets.push(cookie_pair(&cookie));
             // Also scrub the bare session value after `session_id=`.
             let pair = cookie_pair(&cookie);
@@ -41,7 +42,7 @@ impl Auth {
         secrets
     }
 
-    fn current_cookie(&self) -> Option<String> {
+    fn current_cookie(&self) -> Option<Zeroizing<String>> {
         match self {
             Self::None => None,
             Self::Cookie(value) => Some(value.clone()),
@@ -120,13 +121,25 @@ impl ManagerClient {
             .filter(|value| !value.trim().is_empty())
             .ok_or(McpError::MissingUrl)?;
         let parsed = url::Url::parse(url.trim()).map_err(|_| McpError::MissingUrl)?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        let local_host = match parsed.host() {
+            Some(url::Host::Domain("localhost")) => true,
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host().is_none()
+            || (parsed.scheme() == "http" && !local_host)
+        {
             return Err(McpError::MissingUrl);
         }
         let auth = if let Ok(cookie) = std::env::var("MANAGER_SESSION_COOKIE")
             && !cookie.trim().is_empty()
         {
-            Auth::Cookie(session_cookie_header(cookie, parsed.scheme() == "https"))
+            Auth::Cookie(Zeroizing::new(session_cookie_header(
+                cookie,
+                parsed.scheme() == "https",
+            )))
         } else if let (Ok(username), Ok(password)) = (
             std::env::var("MANAGER_USERNAME"),
             std::env::var("MANAGER_PASSWORD"),
@@ -134,7 +147,7 @@ impl ManagerClient {
         {
             Auth::Login {
                 username,
-                password,
+                password: Zeroizing::new(password),
                 session: Mutex::new(None),
             }
         } else {
@@ -314,7 +327,7 @@ impl ManagerClient {
         match (status.is_success() || status.is_redirection(), cookie) {
             (true, Some(pair)) => {
                 if let Ok(mut guard) = session.lock() {
-                    *guard = Some(pair);
+                    *guard = Some(Zeroizing::new(pair));
                 }
                 Ok(())
             }
@@ -339,10 +352,10 @@ impl ManagerClient {
 
     fn apply_auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.auth {
-            Auth::Cookie(cookie) => request.header(reqwest::header::COOKIE, cookie),
+            Auth::Cookie(cookie) => request.header(reqwest::header::COOKIE, cookie.as_str()),
             Auth::Login { session, .. } => match session.lock() {
                 Ok(guard) => match guard.as_deref() {
-                    Some(cookie) => request.header(reqwest::header::COOKIE, cookie),
+                    Some(cookie) => request.header(reqwest::header::COOKIE, cookie.as_str()),
                     None => request,
                 },
                 Err(_) => request,

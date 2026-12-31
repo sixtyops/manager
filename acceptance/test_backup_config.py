@@ -4,7 +4,6 @@ import json
 import os
 import signal
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
 from datetime import timedelta
 from threading import Event
@@ -132,16 +131,16 @@ def start_backup(client, ip, operation):
     return path
 
 
-def finished_backup(client, path):
+def finished_backup(client, path, *, seconds=10):
     def read_status():
         response = client.get(path)
         assert response.status_code in (200, 202)
         return response.json() if response.status_code == 200 else None
 
-    return wait_for(read_status)
+    return wait_for(read_status, seconds=seconds)
 
 
-def assert_restore_waits_for_backup(manager, operator, radio, entered, release):
+def assert_guest_restore_rejected_during_backup(manager, operator, radio, entered, release):
     entered.clear()
     release.clear()
     try:
@@ -149,12 +148,10 @@ def assert_restore_waits_for_backup(manager, operator, radio, entered, release):
         assert entered.wait(timeout=2)
         assert operator.get(path).status_code == 202
         assert start_backup(operator, radio.ip, "stalled-export") == path
-        with manager.client() as guest, ThreadPoolExecutor(max_workers=1) as pool:
-            restore = pool.submit(guest.post, "/api/recovery/restore", json={}, timeout=25)
-            with pytest.raises(TimeoutError):
-                restore.result(timeout=0.2)
-            assert restore.result(timeout=20.5).status_code == 401
-        assert finished_backup(operator, path) == {"success": False, "code": "deadline"}
+        with manager.client() as guest:
+            assert guest.post("/api/recovery/restore", json={}, timeout=2).status_code == 401
+        assert operator.get(path).status_code == 202
+        assert finished_backup(operator, path, seconds=20) == {"success": False, "code": "deadline"}
     finally:
         release.set()
 
@@ -186,7 +183,7 @@ def check_rust_backup(manager, admin, admin_password, radio, cpe, fingerprint, e
         changed = finished_backup(operator, start_backup(operator, radio.ip, "changed"))
         assert changed["success"] is True and changed["changed"] is True
         assert changed["config_hash"] != first["config_hash"]
-        assert_restore_waits_for_backup(manager, operator, radio, entered, release)
+        assert_guest_restore_rejected_during_backup(manager, operator, radio, entered, release)
         assert [row["id"] for row in admin.get(base).json()["history"]] == [changed["id"], first["id"]]
         latest = admin.get(f"{base}/latest").json()
         assert latest["config_hash"] == changed["config_hash"]

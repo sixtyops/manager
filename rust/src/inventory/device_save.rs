@@ -19,6 +19,25 @@ impl Inventory {
         {
             return Err(InventoryError::Forbidden);
         }
+        if !actor.is_admin()
+            && let Some(device_id) = id
+        {
+            let existing_ip: Option<String> =
+                sqlx::query_scalar("SELECT ip FROM devices WHERE id = ?")
+                    .bind(device_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            if existing_ip.as_deref() != Some(&input.ip.to_canonical().to_string()) {
+                return Err(InventoryError::Forbidden);
+            }
+        }
+        if probe::is_forbidden_device_ip(
+            input.ip,
+            self.manager_bind_ip,
+            self.allow_loopback_devices,
+        ) {
+            return Err(InventoryError::Input);
+        }
         let approved_pin = match &input.approved_fingerprint {
             Some(value) => Some(probe::parse_fingerprint(value).ok_or(InventoryError::Input)?),
             None => None,

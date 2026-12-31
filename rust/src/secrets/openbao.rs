@@ -461,8 +461,12 @@ mod tests {
                 .contains(rotation::OLD_MARKER)
         );
         // Unresolved rotations must block restore. A proven cutover can be restored offline.
+        let session =
+            crate::auth::AdminSession::for_test(&offline.database, admin.username()).await;
         let restore = |backup_id, operation_id| {
-            let app = crate::recovery::web::router(offline.clone()).layer(Extension(admin.clone()));
+            let app = crate::recovery::web::router(offline.clone())
+                .layer(Extension(admin.clone()))
+                .layer(Extension(session.clone()));
             let body = serde_json::json!({"backup_id":backup_id,"operation_id":operation_id,"recovery_key": &*recovery_key});
             send_request(
                 app,
