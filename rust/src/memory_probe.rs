@@ -20,6 +20,7 @@ use tokio::{
 
 use crate::{
     bootstrap::{StartupError, storage::Database},
+    devices::registry::{SUPPORTED_MODELS, TNA_30X},
     recovery::{SecretStore, StoreError},
     snapshots::SnapshotError,
 };
@@ -41,6 +42,8 @@ pub enum MemoryProbeError {
     Arguments,
     #[error("The fixture server did not return a valid response.")]
     Fixture,
+    #[error("The fixture model is not in the device registry.")]
+    Model,
     #[error("The workload could not use a file or socket.")]
     Io(#[from] io::Error),
     #[error("The workload database operation failed.")]
@@ -120,6 +123,10 @@ async fn prepare(root: &Path, count: i64) -> Result<SecretStore, MemoryProbeErro
         .execute(&store.database)
         .await?;
 
+    let spec = SUPPORTED_MODELS
+        .iter()
+        .find(|spec| spec.model == TNA_30X[0])
+        .ok_or(MemoryProbeError::Model)?;
     let write = store.writes.lock().await;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'Bench')")
@@ -130,10 +137,12 @@ async fn prepare(root: &Path, count: i64) -> Result<SecretStore, MemoryProbeErro
         let version = store.stage_secret_in(&mut tx, &secret, b"{}").await?;
         sqlx::query(
             "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
-             VALUES (?, ?, 1, 'tachyon', 'TNA-301', 'ap', ?, ?)",
+             VALUES (?, ?, 1, ?, ?, 'ap', ?, ?)",
         )
         .bind(device)
         .bind(address(device))
+        .bind(spec.vendor.as_str())
+        .bind(spec.model)
         .bind(secret)
         .bind(version)
         .execute(&mut *tx)

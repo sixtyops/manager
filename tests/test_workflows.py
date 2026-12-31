@@ -180,7 +180,7 @@ def test_dev_bench_uploads_only_validated_attempt_acceptance():
 
 @pytest.mark.parametrize("defect", [
     None, "request_id", "sha", "digest", "writable", "hardlink", "symlink", "fifo",
-    "oversized", "directory", "directory_symlink", "owner", "row_type", "count",
+    "oversized", "directory", "directory_symlink", "owner", "row_type", "missing_field",
     "measurement", "extra_field", "peak", "duplicate_key",
 ])
 def test_dev_bench_reports_only_trusted_offline_memory_results(tmp_path, defect):
@@ -195,22 +195,22 @@ def test_dev_bench_reports_only_trusted_offline_memory_results(tmp_path, defect)
     result = dict(identity)
     for count in (100, 200):
         result[f"memory_{count}"] = {
-            "configs": count, "successful_fetches": count, "stored_snapshots": count,
-            "retained_rss_mb": count // 10, "peak_rss_mb": count // 5, "allocation_growth_mb": 2,
+            "cgroup_peak_bytes": count * 1024,
+            "host_rss_kib": {"baseline": 15, "final": 20, "sampled_max": 22, "high_water": 24},
         }
     if defect in identity:
         result[defect] = "wrong"
     row = result["memory_200"]
     if defect == "row_type":
         result["memory_200"] = []
-    elif defect == "count":
-        row["successful_fetches"] = 100
+    elif defect == "missing_field":
+        del row["host_rss_kib"]["high_water"]
     elif defect == "measurement":
-        row["retained_rss_mb"] = float("nan")
+        row["host_rss_kib"]["final"] = float("nan")
     elif defect == "extra_field":
         result["memory_100"]["extra"] = 1
     elif defect == "peak":
-        row["peak_rss_mb"] = 1
+        row["cgroup_peak_bytes"] = 1024 ** 3 + 1
 
     marker = tmp_path / "bench-request-published"
     marker.touch()
@@ -224,7 +224,7 @@ def test_dev_bench_reports_only_trusted_offline_memory_results(tmp_path, defect)
     result_path = results / f"{identity['request_id']}.result.json"
     payload = json.dumps(result)
     if defect == "duplicate_key":
-        payload = payload.replace('"configs": 100', '"configs": 100, "configs": 100')
+        payload = payload.replace('"baseline": 15', '"baseline": 15, "baseline": 15')
     if defect == "fifo":
         os.mkfifo(result_path, mode=0o640)
     else:
@@ -258,8 +258,8 @@ def test_dev_bench_reports_only_trusted_offline_memory_results(tmp_path, defect)
     else:
         assert completed.returncode == 0, completed.stderr
         report = summary.read_text()
-        assert "| 100 | 100 | 100 | 10 | 20 | 2 |" in report
-        assert "| 200 | 200 | 200 | 20 | 40 | 2 |" in report
+        assert "| 100 | 102400 | 15 | 20 | 22 | 24 |" in report
+        assert "| 200 | 204800 | 15 | 20 | 22 | 24 |" in report
         assert all(label not in report for label in ("Bench:", "PASS", "integration", "health", "version"))
 
 

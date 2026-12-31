@@ -15,10 +15,14 @@ async fn main() -> std::process::ExitCode {
             sixtyops_manager::memory_probe::COMMAND,
         ))
     {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
         return match sixtyops_manager::memory_probe::run().await {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("snapshot-memory: FAIL: {error}");
+                tracing::error!(error = %error, "manager.memory_probe.failed");
                 std::process::ExitCode::FAILURE
             }
         };
