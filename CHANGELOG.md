@@ -431,8 +431,7 @@ All notable changes to this project are documented in this file.
 - CPE rows show a tree connector and AP rows show their CPE count.
 - Use the Overview tiles to check site health, review activity and estimate when eligible devices will finish.
 - Admins can preview the next wave on a time bar and save the first window limit before arming work.
-- Administrators can allow passkeys for arming in Settings. Hardware keys remain required by default.
-- Allowing passkeys requires proof from an existing arming key when one is registered.
+- Dev bench mode (`MANAGER_ALLOW_DEV_BENCH_KEY`) lets administrators allow passkeys for arming in Settings (requiring proof from an existing arming key when one is registered); production instances require hardware keys.
 - Manager now opens the SvelteKit console at /. Use Firmware to review targets, confirm downgrades and arm a rollout.
 - The /next address redirects to the same console.
 - Manager now reads Tachyon TNS-100 switches and lists them under their site as read-only devices.
