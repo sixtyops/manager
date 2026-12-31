@@ -18,6 +18,12 @@ SUBMIT_SPEC = importlib.util.spec_from_file_location("bench_submit", BENCH / "su
 submit = importlib.util.module_from_spec(SUBMIT_SPEC)
 SUBMIT_SPEC.loader.exec_module(submit)
 
+SOURCE_TAG_CASES = [
+    ("v2.0.0", True), ("v2.0.0-dev1", True), ("v1.4.1-dev10", True),
+    ("v2.0.1", False), ("v1.4.1", False), ("v2.0.0-dev", False), ("v2.0.0-rc1", False),
+    ("v2.0.0\n", False), ("xv2.0.0", False), ("v2.0.0x", False), ("v2x0x0", False),
+    ("2.0.0", False), ("latest", False), ("", False),
+]
 REQUEST = {"digest": "sha256:" + "a" * 64, "sha": "b" * 40, "tag": "v1.4.1-dev10", "request_id": "123456-1"}
 ORIGINAL = "1" * 64
 CANDIDATE = "2" * 64
@@ -444,9 +450,19 @@ def test_next_request_recovers_interrupted_probe_setup(host, mode, monkeypatch):
 def test_request_validation_is_strict():
     assert controller.validate_request(REQUEST) == REQUEST
     for bad in ({"command": "id"}, {"digest": "sha256:" + "A" * 64}, {"sha": "b" * 39},
-                {"tag": "latest"}, {"request_id": "not-a-run"}):
+                {"request_id": "not-a-run"}):
         with pytest.raises(ValueError):
             controller.validate_request({**REQUEST, **bad})
+
+
+@pytest.mark.parametrize(("tag", "accepted"), SOURCE_TAG_CASES)
+def test_request_accepts_only_supported_source_tags(tag, accepted):
+    request = {**REQUEST, "tag": tag}
+    if accepted:
+        assert controller.validate_request(request) == request
+    else:
+        with pytest.raises(ValueError, match="invalid request tag"):
+            controller.validate_request(request)
 
 
 def test_result_publication_binds_request_and_retires_previous_results(host, monkeypatch):

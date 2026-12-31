@@ -55,7 +55,7 @@ SETUP_NAMES = {"preflight": "sixtyops-bench-preflight", "fixture-setup": "sixtyo
 SETUP_FAILURES = {43: "missing host counter", 44: "freeze timeout", 45: "setup cleanup failure",
                   47: "storage verification failed"}
 DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups", "64m"))
-DEV_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+")
+SOURCE_TAG = re.compile(r"v(?:[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+|2\.0\.0)")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 REQUEST_ID = re.compile(r"[0-9]{1,20}-[0-9]{1,10}")
@@ -267,7 +267,7 @@ class Budget:
 def validate_request(data):
     if not isinstance(data, dict) or set(data) != {"digest", "sha", "tag", "request_id"}:
         raise ValueError("request must contain digest, sha, tag, and request_id")
-    for key, pattern in (("digest", DIGEST), ("sha", COMMIT_SHA), ("tag", DEV_TAG)):
+    for key, pattern in (("digest", DIGEST), ("sha", COMMIT_SHA), ("tag", SOURCE_TAG)):
         if not isinstance(data[key], str) or not pattern.fullmatch(data[key]):
             raise ValueError("invalid request " + key)
     if not isinstance(data["request_id"], str) or not REQUEST_ID.fullmatch(data["request_id"]):
