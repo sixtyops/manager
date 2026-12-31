@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    uses: sixtyops/manager/.github/workflows/build-provenance.yml@58461f30890142ea3d2da2b45cf2dfba670f7346
+    uses: sixtyops/manager/.github/workflows/build-provenance.yml@f14e5b35ac8595de48960473f5536ad41f3caab1
     permissions:
       contents: read
       packages: write

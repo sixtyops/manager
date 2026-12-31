@@ -112,13 +112,25 @@ def test_only_manual_dev_bench_uses_the_dedicated_runner():
     assert matches == ["dev-bench.yml"]
     bench = _workflow(WORKFLOWS / "dev-bench.yml")
     assert _trigger_names(bench["on"]) == {"workflow_dispatch"}
-    assert bench["jobs"]["build"]["uses"].endswith("@58461f30890142ea3d2da2b45cf2dfba670f7346")
     assert bench["jobs"]["build"]["permissions"] == {
         "contents": "read", "packages": "write", "id-token": "write", "attestations": "write",
     }
     assert bench["jobs"]["bench"]["permissions"] == {}
     source = (WORKFLOWS / "dev-bench.yml").read_text(encoding="utf-8")
     assert '"request_id": os.environ["REQUEST_ID"]' in source
+
+
+def test_bench_signer_pin_agrees_everywhere():
+    uses = _workflow(WORKFLOWS / "dev-bench.yml")["jobs"]["build"]["uses"]
+    pin = re.fullmatch(
+        r"sixtyops/manager/\.github/workflows/build-provenance\.yml@([0-9a-f]{40})", uses
+    )
+    assert pin
+    controller = WORKFLOWS.parents[1] / "dev-host/bench-controller"
+    source = (controller / "controller.py").read_text(encoding="utf-8")
+    assert re.findall(r'^SIGNER_SHA = "([^"]+)"$', source, re.M) == [pin.group(1)]
+    guide = (controller / "INSTALL.md").read_text(encoding="utf-8")
+    assert re.findall(r"build-provenance\.yml@([0-9a-f]{40})", guide) == [pin.group(1)]
 
 
 def test_dev_bench_uploads_only_validated_attempt_acceptance():
