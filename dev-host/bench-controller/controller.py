@@ -38,11 +38,7 @@ SIGNER_SHA = "f14e5b35ac8595de48960473f5536ad41f3caab1"
 SOURCE_PREDICATE = "https://github.com/sixtyops/manager/attestations/verified-source/v1"
 RUN_LIMIT = 1800
 RECOVERY_LIMIT = 270
-PROBE_LIMIT = 600
-PROBE_CLEANUP_LIMIT = 30
-HOOK_KILL_GRACE = 5
 HOOK_NO_CREATE = 42  # The trusted hook returns this only before Docker create starts.
-HOOK_CREATE_REJECTED = 48  # Docker rejected create and returned no container ID.
 RECOVERY_PROBE_LIMIT = 45
 RECOVERY_VOLUME_LIMIT = 30
 RECOVERY_ROUTE_LIMIT = 60
@@ -61,26 +57,12 @@ COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 REQUEST_ID = re.compile(r"[0-9]{1,20}-[0-9]{1,10}")
 DOCKER = "/usr/bin/docker"
 GH = "/usr/bin/gh"
-TIMEOUT = "/usr/bin/timeout"
+LEGACY_MEMORY_ROW = {"configs", "successful_fetches", "stored_snapshots",
+                     "retained_rss_mb", "peak_rss_mb", "allocation_growth_mb"}
 
 
 class BenchError(RuntimeError):
     pass
-
-
-def validate_memory_result(data, count):
-    measurements = {"retained_rss_mb", "peak_rss_mb", "allocation_growth_mb"}
-    counts = {"configs", "successful_fetches", "stored_snapshots"}
-    if (not isinstance(data, dict) or set(data) != counts | measurements
-            or any(type(data[key]) is not int or data[key] != count for key in counts)):
-        raise BenchError("trusted hook returned invalid memory fields or counts")
-    for key in measurements:
-        value = data[key]
-        if type(value) not in (int, float) or not 0 <= value <= 1024 or not math.isfinite(value):
-            raise BenchError("trusted hook returned an invalid memory measurement")
-    if data["peak_rss_mb"] < data["retained_rss_mb"]:
-        raise BenchError("trusted hook returned peak RSS below retained RSS")
-    return data
 
 
 def validate_interval_evidence(data):
@@ -164,8 +146,12 @@ def read_pending_result(state=None, *, clock=time.time):
             or any(not isinstance(pending[key], str) or not pattern.fullmatch(pending[key])
                    for key, pattern in bindings.items())):
         raise BenchError("invalid pending bench result envelope")
-    for size in (100, 200):
-        validate_memory_result(pending[f"memory_{size}"], size)
+    rows = [pending[f"memory_{size}"] for size in (100, 200)]
+    # An older controller stored candidate measurements. Discard them after the binding checks.
+    legacy = all(isinstance(row, dict) and row.keys() == LEGACY_MEMORY_ROW for row in rows)
+    if not legacy:
+        for row in rows:
+            validate_interval_evidence(row)
     if state is not None and (
             pending["run_id"] != state["run_id"]
             or any(pending[key] != state.get("request", {}).get(key) for key in ("request_id", "sha", "digest"))):
@@ -183,7 +169,7 @@ def read_pending_result(state=None, *, clock=time.time):
         if state is None and pending["recovery_verified"] is not True:
             raise BenchError("pending acceptance has no verified recovery")
         age = clock() - acceptance["completed_at"]
-    if pending.get("storage_verified") is not True or not 0 <= age < RESULT_MAX_AGE:
+    if legacy or pending.get("storage_verified") is not True or not 0 <= age < RESULT_MAX_AGE:
         PENDING_RESULT.unlink()
         sync_state_directory()
         return None
@@ -406,6 +392,7 @@ def wait_health(budget, container_id):
 
 
 def remove_memory_probes(budget, state):
+    """Remove probe containers that a journal from an older controller still names."""
     pending = state.get("memory_probes", {})
     if isinstance(pending, list):
         pending = dict.fromkeys(pending)
@@ -578,7 +565,6 @@ def suite_revision():
     installed = Path(__file__).resolve().parent
     suite = (Path(__file__), HOOK, STORAGE_VERIFIER, OBSERVER, ROUTE_CLIENT,
              installed / "candidate_route.py", installed / "lab_firmware.py",
-             HOOK.with_name("rust-memory-probe"), HOOK.with_name("memory_probe_contract.py"),
              ROUTE_CLIENT.with_name("manifest.json"))
     revisions = {}
     for path in suite:
@@ -861,6 +847,7 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
     helper = trusted_path(PREFLIGHT_HELPER, stat.S_ISREG, 0o022)
     if not helper.st_mode & stat.S_IXOTH:
         raise BenchError("the preflight helper must be executable by the remapped container user")
+    rows = {}
     for count in (None, 100, 200):
         mode = "preflight" if count is None else "fixture-setup"
         operation = "memory probe host preflight" if count is None else "memory probe fixture setup"
@@ -904,13 +891,15 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
             validate_storage_evidence(evidence)
             print(f"memory probe {count} storage verdict: PASS", flush=True)
             print(f"memory probe {count} frozen interval evidence: {json.dumps(evidence)}", flush=True)
+            del evidence["storage_verified"]
+            rows[f"memory_{count}"] = evidence
+    return rows
 
 
 def run_candidate(request, lock_fds=()):
     budget = Budget(RUN_LIMIT)
     network_settings = route_config()
     check_hook()
-    trusted_path(HOOK.with_name("rust-memory-probe"), stat.S_ISREG, 0o022)
     check_storage_verifier()
     check_user_namespace(budget)
     image = f"{IMAGE}@{request['digest']}"
@@ -935,7 +924,7 @@ def run_candidate(request, lock_fds=()):
         raise BenchError("could not identify the running dev container and candidate image")
 
     run_id = uuid.uuid4().hex
-    check_probe_setup(budget, request["digest"], candidate_image, run_id, lock_fds)
+    rows = check_probe_setup(budget, request["digest"], candidate_image, run_id, lock_fds)
     volumes = [f"bench-{run_id}-{i}" for i in range(len(DATA_MOUNTS))]
     state = {"container_id": current["Id"], "image_id": current["Image"], "image": current_ref,
              "config": current["Config"], "host_config": current["HostConfig"],
@@ -1009,77 +998,10 @@ def run_candidate(request, lock_fds=()):
         state["acceptance"] = acceptance_evidence(state, observer, suite, manifest)
         state["lab_access"] = "verified"
         record_state(state)
-    probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
-    if any(named_container(budget, name) for name in probe_names):
-        raise BenchError("memory probe container name is already occupied")
-    rows = {}
-    for count, name in zip((100, 200), probe_names):
-        rows[f"memory_{count}"] = run_memory_probe(budget, state, request["digest"], name, count)
     budget.remaining()
     if route and suite_revision() != suite:
         raise BenchError("installed trusted suite changed during the run")
     store_pending_result(state, rows)
-
-
-def run_memory_probe(run_budget, state, digest, name, count):
-    budget = Budget(PROBE_LIMIT)
-    budget.end = min(budget.end, run_budget.end)
-    hook_end = budget.end - PROBE_CLEANUP_LIMIT
-    work_end = hook_end - HOOK_KILL_GRACE
-    if work_end - time.monotonic() < 1:
-        raise BenchError("insufficient bench time for a memory probe")
-    pending = state.setdefault("memory_probes", {})
-    pending[name] = None
-    record_state(state)
-    seconds = int(work_end - time.monotonic())
-    if seconds < 1:
-        del pending[name]
-        record_state(state)
-        raise BenchError("insufficient bench time for a memory probe")
-
-    try:
-        result = subprocess.run(
-            [TIMEOUT, "--signal=TERM", f"--kill-after={HOOK_KILL_GRACE}", str(seconds),
-             str(HOOK), digest, state["run_id"], name, str(count), str(work_end)],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=max(0, hook_end - time.monotonic()),
-        )
-    except (FileNotFoundError, PermissionError) as exc:
-        del pending[name]
-        record_state(state)
-        raise BenchError("trusted bench hook launcher could not start") from exc
-    except (subprocess.SubprocessError, OSError) as exc:
-        hook_error = BenchError("trusted bench hook failed")
-        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == HOOK_NO_CREATE:
-            del pending[name]
-            record_state(state)
-        elif isinstance(exc, subprocess.CalledProcessError) and exc.returncode == HOOK_CREATE_REJECTED:
-            state.setdefault("memory_probe_rejections", []).append(name)
-            record_state(state)
-            try:
-                remove_memory_probes(budget, state)
-            except Exception as cleanup_error:
-                detail = str(cleanup_error) if isinstance(cleanup_error, BenchError) else type(cleanup_error).__name__
-                hook_error.add_note(f"probe cleanup: {detail}")
-        else:
-            try:
-                remove_memory_probes(budget, state)
-            except Exception as cleanup_error:
-                detail = str(cleanup_error) if isinstance(cleanup_error, BenchError) else type(cleanup_error).__name__
-                hook_error.add_note(f"probe cleanup: {detail}")
-        raise hook_error from exc
-
-    try:
-        budget.remaining()
-        output = parse_result(result.stdout)
-        key = f"memory_{count}"
-        if not isinstance(output, dict) or set(output) != {key}:
-            raise BenchError("trusted hook returned the wrong memory row")
-        row = validate_memory_result(output[key], count)
-    finally:
-        remove_memory_probes(budget, state)
-    budget.remaining()
-    return row
 
 
 def reject_duplicate_keys(pairs):

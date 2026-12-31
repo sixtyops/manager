@@ -10,6 +10,23 @@ async fn main() -> std::process::ExitCode {
             }
         };
     }
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            sixtyops_manager::memory_probe::COMMAND,
+        ))
+    {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+        return match sixtyops_manager::memory_probe::run().await {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!(error = %error, "manager.memory_probe.failed");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     // The MCP stdio transport owns stdout for JSON-RPC, so it must start
     // before any tracing subscriber writes there.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp")) {

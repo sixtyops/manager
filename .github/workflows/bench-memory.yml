@@ -1,0 +1,47 @@
+name: Bench Memory
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'rust/src/main.rs'
+      - 'rust/src/lib.rs'
+      - 'rust/src/memory_probe.rs'
+      - 'rust/src/snapshots/**'
+      - 'rust/migrations/**'
+      - 'scripts/bench/**'
+      - 'dev-host/bench-controller/controller.py'
+      - 'tests/test_bench_memory_integration.py'
+      - 'tests/test_bench_storage_verifier.py'
+      - 'Dockerfile'
+      - '.github/workflows/bench-memory.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-memory-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  memory-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Install the storage verifier library for the system Python
+        run: sudo apt-get update && sudo apt-get install -y python3-cryptography
+      - name: Build the candidate image
+        run: docker build -t bench-candidate:local .
+      - name: Run the memory gate against the candidate image
+        run: |
+          uname -r
+          sudo env BENCH_TEST_IMAGE=bench-candidate:local "$(command -v python)" \
+            -m pytest -v -rA -p no:cacheprovider tests/test_bench_memory_integration.py
