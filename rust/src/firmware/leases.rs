@@ -269,6 +269,76 @@ pub(crate) async fn reconcile(pool: &SqlitePool) -> sqlx::Result<()> {
     recover(pool, None).await
 }
 
+// Startup owns all claims. Lease-drop cleanup must never settle a live sibling.
+async fn reconcile_members(conn: &mut SqliteConnection) -> sqlx::Result<()> {
+    let claims: Vec<(i64, i64, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT d.rollout_id, d.device_id, d.attempt_id,
+                CASE WHEN a.id IS NULL THEN 'missing_attempt'
+                     WHEN a.device_id!=d.device_id THEN 'unverified_attempt'
+                     WHEN a.state='failed' THEN coalesce(nullif(trim(a.outcome),''),'failed')
+                     WHEN a.outcome='verified' AND a.artifact_sha256=d.artifact_sha256
+                          AND a.target_version=d.target_version AND a.model=d.model THEN NULL
+                     ELSE 'unverified_attempt' END
+         FROM firmware_rollout_devices d
+         LEFT JOIN firmware_attempts a ON a.id=d.attempt_id
+         WHERE d.status='in_flight' AND (a.id IS NULL OR a.state IN ('failed','succeeded'))
+         ORDER BY d.rollout_id, d.position",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (rollout, device, attempt, reason) in claims {
+        let status = if reason.is_some() {
+            "failed"
+        } else {
+            "succeeded"
+        };
+        sqlx::query(
+            "UPDATE firmware_rollout_devices SET status=?
+             WHERE rollout_id=? AND device_id=? AND status='in_flight'",
+        )
+        .bind(status)
+        .bind(rollout)
+        .bind(device)
+        .execute(&mut *conn)
+        .await?;
+        if let Some(reason) = &reason {
+            sqlx::query(
+                "UPDATE firmware_rollouts SET status='held', held_device_id=?, held_reason=?,
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id=? AND status IN ('queued','running')",
+            )
+            .bind(device)
+            .bind(reason)
+            .bind(rollout)
+            .execute(&mut *conn)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE firmware_rollouts SET status='complete',
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id=?1 AND status IN ('queued','running') AND NOT EXISTS (
+                     SELECT 1 FROM firmware_rollout_devices WHERE rollout_id=?1 AND status!='succeeded')",
+            )
+            .bind(rollout)
+            .execute(&mut *conn)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
+             VALUES ('system','firmware-rollout-' || ?1,'firmware.rollout.step',?1,
+                json_object('device_id',?2,'attempt_id',?3,'status',?4,'reason',?5,'restart',1))",
+        )
+        .bind(rollout)
+        .bind(device)
+        .bind(attempt)
+        .bind(status)
+        .bind(reason)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     clear_cancelled_holds(&mut tx).await?;
@@ -295,6 +365,7 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
         )
         .execute(&mut *tx)
         .await?;
+        reconcile_members(&mut tx).await?;
     }
     let reason = if owner.is_some() {
         "interrupted_by_cancellation"

@@ -355,6 +355,7 @@ fn err_response(error: &RolloutError) -> (StatusCode, Json<Value>) {
 
 #[cfg(test)]
 mod tests {
+    mod restart;
     use std::collections::HashSet;
 
     use super::*;
