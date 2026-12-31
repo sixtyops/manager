@@ -134,22 +134,25 @@ Expect: Root owns the hook directory. Group and other users lack write access.
 
 ```bash
 install -o root -g root -m 0750 /root/sixtyops-manager/scripts/bench/controller_hook.py /usr/local/libexec/sixtyops-bench-hook
-install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/memory_probe_contract.py /usr/local/libexec/
-# Require the validated Rust probe at /usr/local/libexec/rust-memory-probe before enabling pickup.
 install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/storage_verifier.py /usr/local/libexec/
 install -o root -g root -m 0644 /root/sixtyops-manager/dev-host/bench-controller/acceptance_contract.py /usr/local/libexec/
 ```
 
-Expect: Root can execute the trusted hook, and `gh-runner-bench` can read `/usr/local/libexec/acceptance_contract.py`. The probe runs offline under UID and GID 1500. Its writable tmpfs paths belong to that user. The Rust probe and storage verification still need validation before request pickup.
+Expect: Root can execute the trusted hook, and `gh-runner-bench` can read `/usr/local/libexec/acceptance_contract.py`. On an upgraded host, remove any old `/usr/local/libexec/memory_probe_contract.py` if present. The memory workload is the hidden command `sixtyops-manager __snapshot-memory 100|200` inside the verified candidate image. The hook starts it offline as UID and GID 1500 with writable tmpfs paths owned by that user, serves fixtures, freezes the container, and measures cgroup peak and RSS from the host; the workload reports no measurement.
 The controller records each probe container name before it starts that probe
 and passes the verified image digest to the hook. Recovery removes containers that
 match the recorded names, image, and run label. The controller rejects images
 that declare Docker volumes. Docker logging is disabled for bench containers.
 
 Install the host distribution's `busybox-static`, `binutils`, and
-`python3-cryptography` packages. The host verifier uses the `nobody` account
-and the system Python. It checks frozen storage before the controller stops
-the dev service. Check the service journal for both storage verdicts.
+`python3-cryptography` packages. The host verifier (`storage_verifier.py`) uses
+the `nobody` account and the system Python to verify Manager 2.0 storage
+(`bench.db`, `bench.db-wal`, `bench.key`): the exact device set, one snapshot
+per device, decrypted snapshot content matching the fixture, and snapshots
+stored only in the WAL. Each size (`100` and `200`) runs once before the
+controller stops the dev service; the host memory values and storage verdict go
+to the bench summary after recovery, with no second diagnostic run. Check the
+service journal for both storage verdicts.
 The hook uses `readelf` to check that `/usr/bin/busybox` has no dynamic loader.
 Install the updated service unit with the controller and hook. The unit allows
 the hook to write to the cgroup freezer and reset the memory peak.
@@ -161,9 +164,9 @@ service journal. Both setup containers must be removed before the dev service
 stops. If an interrupted setup leaves a reserved container, inspect
 `sixtyops-bench-preflight` and `sixtyops-bench-fixture-setup` before retrying.
 
-Each 100- or 200-config probe has a 10-minute limit that includes output and
-cleanup. The probe resets the Linux process RSS high-water counter before
-polling. Candidate RSS values are diagnostic.
+Each 100- or 200-config probe keeps the 10-minute deadline (including output
+and cleanup) and 1 GiB memory limit. The host measures cgroup peak and RSS
+directly without trusting candidate self-reports.
 
 ```bash
 env GH_CONFIG_DIR=/var/lib/sixtyops-bench/gh gh auth login --hostname github.com --web
