@@ -413,7 +413,7 @@ install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/trusted_api
 ```
 
 Run each bench in this order:
-1. Run Build provenance to publish the candidate digest and start the `dev-bench` workflow.
+1. Dispatch Dev bench with the signed tag, then wait for its build job to publish the candidate digest.
 2. While the bench job waits on the `dev-bench` environment reviewer, put a root-owned file with mode `0600` at `/var/lib/sixtyops-bench/lab-approval.json`. Set `request` to an object with the exact `request_id`, `sha` and `digest` from the approved bench request. Set `firmware` to the AP and CPE plan described above.
 3. Approve the waiting `dev-bench` environment review so the job submits the request.
 
