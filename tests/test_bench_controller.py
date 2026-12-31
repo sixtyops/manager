@@ -1599,6 +1599,17 @@ def test_acceptance_recovery_retries_at_each_boundary(host, acceptance_result, m
     assert not controller.PENDING_RESULT.exists()
 
 
+def test_acceptance_is_public_before_the_result(acceptance_result, monkeypatch):
+    # The dev bench workflow waits only for the result, then reads acceptance once.
+    write = controller.write_public_result
+    published = []
+    monkeypatch.setattr(controller, "write_public_result",
+                        lambda results, name, *args: (published.append(name), write(results, name, *args)))
+    controller.restore()
+    request_id = REQUEST["request_id"]
+    assert published == [f"{request_id}.acceptance.json", f"{request_id}.result.json"]
+
+
 @pytest.mark.parametrize("phase", ["accounts", "admission", "update", "final_read"])
 def test_interrupted_lab_run_never_publishes(host, acceptance_result, phase):
     state, _, public = acceptance_result

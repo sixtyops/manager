@@ -112,13 +112,25 @@ def test_only_manual_dev_bench_uses_the_dedicated_runner():
     assert matches == ["dev-bench.yml"]
     bench = _workflow(WORKFLOWS / "dev-bench.yml")
     assert _trigger_names(bench["on"]) == {"workflow_dispatch"}
-    assert bench["jobs"]["build"]["uses"].endswith("@58461f30890142ea3d2da2b45cf2dfba670f7346")
     assert bench["jobs"]["build"]["permissions"] == {
         "contents": "read", "packages": "write", "id-token": "write", "attestations": "write",
     }
     assert bench["jobs"]["bench"]["permissions"] == {}
     source = (WORKFLOWS / "dev-bench.yml").read_text(encoding="utf-8")
     assert '"request_id": os.environ["REQUEST_ID"]' in source
+
+
+def test_bench_signer_pin_agrees_everywhere():
+    uses = _workflow(WORKFLOWS / "dev-bench.yml")["jobs"]["build"]["uses"]
+    pin = re.fullmatch(
+        r"sixtyops/manager/\.github/workflows/build-provenance\.yml@([0-9a-f]{40})", uses
+    )
+    assert pin
+    controller = WORKFLOWS.parents[1] / "dev-host/bench-controller"
+    source = (controller / "controller.py").read_text(encoding="utf-8")
+    assert re.findall(r'^SIGNER_SHA = "([^"]+)"$', source, re.M) == [pin.group(1)]
+    guide = (controller / "INSTALL.md").read_text(encoding="utf-8")
+    assert re.findall(r"build-provenance\.yml@([0-9a-f]{40})", guide) == [pin.group(1)]
 
 
 def test_dev_bench_uploads_only_validated_attempt_acceptance():
@@ -132,8 +144,15 @@ def test_dev_bench_uploads_only_validated_attempt_acceptance():
     assert upload["with"]["name"] == "bench-acceptance-${{ github.run_id }}-${{ github.run_attempt }}"
     validation_index = next(index for index, step in enumerate(steps)
                             if step.get("name") == "Validate bench acceptance evidence")
-    assert validation_index < upload_index
+    # The controller publishes acceptance before the result, so waiting for the result covers both.
+    wait_index = next(index for index, step in enumerate(steps)
+                      if step.get("name") == "Wait for and report offline memory measurements")
+    assert wait_index < validation_index < upload_index
+    assert not any("if" in step or "continue-on-error" in step for step in steps)
     validation = steps[validation_index]
+    # The runner user must not be able to read /root.
+    assert "Path('/usr/local/libexec/acceptance_contract.py')" in validation["run"]
+    assert "/root" not in validation["run"]
     assert "module.validate(raw)" in validation["run"]
     assert "EXPECTED_REQUEST_ID" in validation["run"]
     assert validation["env"]["EXPECTED_SHA"] == "${{ needs.build.outputs.sha }}"
@@ -166,7 +185,8 @@ def test_dev_bench_uploads_only_validated_attempt_acceptance():
 ])
 def test_dev_bench_reports_only_trusted_offline_memory_results(tmp_path, defect):
     workflow = _workflow(WORKFLOWS / "dev-bench.yml")
-    step = workflow["jobs"]["bench"]["steps"][-1]
+    step = next(step for step in workflow["jobs"]["bench"]["steps"]
+                if step.get("name") == "Wait for and report offline memory measurements")
     assert step["env"]["EXPECTED_SHA"] == "${{ needs.build.outputs.sha }}"
     assert step["env"]["EXPECTED_DIGEST"] == "${{ needs.build.outputs.digest }}"
     assert step["env"]["EXPECTED_REQUEST_ID"] == "${{ github.run_id }}-${{ github.run_attempt }}"

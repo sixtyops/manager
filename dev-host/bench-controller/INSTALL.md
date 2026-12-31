@@ -137,9 +137,10 @@ install -o root -g root -m 0750 /root/sixtyops-manager/scripts/bench/controller_
 install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/memory_probe_contract.py /usr/local/libexec/
 # Require the validated Rust probe at /usr/local/libexec/rust-memory-probe before enabling pickup.
 install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/storage_verifier.py /usr/local/libexec/
+install -o root -g root -m 0644 /root/sixtyops-manager/dev-host/bench-controller/acceptance_contract.py /usr/local/libexec/
 ```
 
-Expect: Root can execute the trusted hook. The probe runs offline under UID and GID 1500. Its writable tmpfs paths belong to that user. The Rust probe and storage verification still need validation before request pickup.
+Expect: Root can execute the trusted hook, and `gh-runner-bench` can read `/usr/local/libexec/acceptance_contract.py`. The probe runs offline under UID and GID 1500. Its writable tmpfs paths belong to that user. The Rust probe and storage verification still need validation before request pickup.
 The controller records each probe container name before it starts that probe
 and passes the verified image digest to the hook. Recovery removes containers that
 match the recorded names, image, and run label. The controller rejects images
@@ -248,7 +249,7 @@ journal records rejected requests, including requests received while recovery
 is incomplete.
 
 The hosted caller uses the approved build workflow at
-`sixtyops/manager/.github/workflows/build-provenance.yml@58461f30890142ea3d2da2b45cf2dfba670f7346`.
+`sixtyops/manager/.github/workflows/build-provenance.yml@f14e5b35ac8595de48960473f5536ad41f3caab1`.
 The controller verifies build provenance and the signed source statement for
 the requested digest, SHA, and tag before Docker pulls the image.
 
@@ -403,16 +404,19 @@ while the journal is present.
 
 ## Enable acceptance for one request
 
+Before the first bench run, create the GitHub Actions `dev-bench` environment with a required reviewer so the bench job pauses for operator approval instead of starting immediately after the build.
+
 Install the fixed manifest beside the installed trusted client.
 
 ```bash
 install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/trusted_api/manifest.json /usr/local/sbin/manifest.json
 ```
 
-After operator approval, put a root-owned file with mode `0600` at
-`/var/lib/sixtyops-bench/lab-approval.json`. Set `request` to an object
-with the exact `request_id`, `sha` and `digest` from the approved bench
-request. Set `firmware` to the AP and CPE plan described above.
+Run each bench in this order:
+1. Dispatch Dev bench with the signed tag, then wait for its build job to publish the candidate digest.
+2. While the bench job waits on the `dev-bench` environment reviewer, put a root-owned file with mode `0600` at `/var/lib/sixtyops-bench/lab-approval.json`. Set `request` to an object with the exact `request_id`, `sha` and `digest` from the approved bench request. Set `firmware` to the AP and CPE plan described above.
+3. Approve the waiting `dev-bench` environment review so the job submits the request.
+
 The controller consumes this file before accessing the lab. A new attempt
 requires a new approval. Keep the route configuration absent for offline runs.
 
