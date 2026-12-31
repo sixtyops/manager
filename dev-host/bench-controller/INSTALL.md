@@ -249,7 +249,7 @@ journal records rejected requests, including requests received while recovery
 is incomplete.
 
 The hosted caller uses the approved build workflow at
-`sixtyops/manager/.github/workflows/build-provenance.yml@58461f30890142ea3d2da2b45cf2dfba670f7346`.
+`sixtyops/manager/.github/workflows/build-provenance.yml@f14e5b35ac8595de48960473f5536ad41f3caab1`.
 The controller verifies build provenance and the signed source statement for
 the requested digest, SHA, and tag before Docker pulls the image.
 
